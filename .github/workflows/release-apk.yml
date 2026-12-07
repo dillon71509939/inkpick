@@ -1,0 +1,129 @@
+# 버전이 올라가면 깃허브가 직접 APK를 빌드해서 Releases에 올린다.
+#   · pubspec.yaml의 version이 바뀌어 main에 올라오면 자동으로 돈다. Actions 탭에서 손으로 돌릴 수도 있다.
+#   · 그 버전의 릴리스가 이미 있으면 아무것도 하지 않는다.
+#   · AI 키는 넣지 않는다(secrets.json 없이 빌드). 올리기 전에 APK 안에 키가 없는지 한 번 더 검사한다.
+#   · 디버그 빌드다. 릴리스 빌드는 실행 직후 꺼지는 문제가 있어 쓰지 않는다.
+name: APK 빌드와 배포
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - pubspec.yaml
+      - .github/workflows/release-apk.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write # 릴리스를 만들려면 필요하다
+
+concurrency:
+  group: release-apk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest # setup.ps1을 팀원 PC와 똑같이 돌리려고 윈도우를 쓴다
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 버전 읽기
+        id: ver
+        shell: pwsh
+        run: |
+          $line = (Select-String -Path pubspec.yaml -Pattern '^version:\s*(\S+)').Matches[0].Groups[1].Value
+          $ver = $line.Split('+')[0]
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          gh release view "v$ver" --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) { "exists=true" >> $env:GITHUB_OUTPUT; Write-Host "v$ver 릴리스가 이미 있습니다. 건너뜁니다." }
+          else { "exists=false" >> $env:GITHUB_OUTPUT; Write-Host "v$ver 를 빌드합니다." }
+          exit 0
+
+      - uses: actions/setup-java@v4
+        if: steps.ver.outputs.exists == 'false'
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: subosito/flutter-action@v2
+        if: steps.ver.outputs.exists == 'false'
+        with:
+          flutter-version: '3.47.2'
+          channel: stable
+          cache: true
+
+      # 서명 키를 버전마다 같게 유지한다. 키가 바뀌면 앱을 지우고 다시 깔아야 해서 노트가 지워진다.
+      # 저장소 Secret DEBUG_KEYSTORE_B64가 있으면 그것을, 없으면 캐시에 둔 키를 쓴다(캐시는 7일 넘게 안 쓰면 지워진다).
+      - name: 서명 키 캐시
+        if: steps.ver.outputs.exists == 'false'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: inkpick-debug-keystore-v1
+
+      - name: 서명 키 준비
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          $dir = Join-Path $env:USERPROFILE '.android'
+          $ks = Join-Path $dir 'debug.keystore'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          if ($env:DEBUG_KEYSTORE_B64) {
+            [System.IO.File]::WriteAllBytes($ks, [Convert]::FromBase64String($env:DEBUG_KEYSTORE_B64))
+            Write-Host "저장소 Secret의 서명 키를 씁니다."
+          } elseif (Test-Path $ks) {
+            Write-Host "캐시에 있던 서명 키를 씁니다."
+          } else {
+            keytool -genkeypair -keystore $ks -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            Write-Host "서명 키를 새로 만들었습니다. 이전 빌드와 서명이 다릅니다."
+          }
+
+      - name: 프로젝트 준비 (setup.ps1)
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          if (Test-Path secrets.json) { Remove-Item secrets.json } # 있을 리 없지만, 있어도 넣지 않는다
+          ./setup.ps1
+
+      - name: 코드 분석
+        if: steps.ver.outputs.exists == 'false'
+        run: flutter analyze
+
+      - name: 단위 테스트
+        if: steps.ver.outputs.exists == 'false'
+        run: flutter test
+
+      - name: APK 빌드 (디버그, arm64, AI 키 없음)
+        if: steps.ver.outputs.exists == 'false'
+        run: flutter build apk --debug --target-platform android-arm64
+
+      - name: APK에 키가 없는지 검사
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $apk = "inkpick-v${{ steps.ver.outputs.version }}-nokey.apk"
+          Copy-Item build/app/outputs/flutter-apk/app-debug.apk $apk
+          $text = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($apk))
+          if ($text -match 'AIza[0-9A-Za-z_\-]{30,}') { Write-Error "APK 안에 API 키로 보이는 글이 있습니다. 올리지 않습니다."; exit 1 }
+          Write-Host ("{0}: {1:N0} MB, 키 없음" -f $apk, ((Get-Item $apk).Length / 1MB))
+
+      - name: 릴리스 만들기
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $notes = @"
+          ``CHANGES.md``의 맨 위 항목이 이 버전에서 바뀐 내용입니다.
+
+          **설치**
+          - ``inkpick-v$ver-nokey.apk``를 받아 폰이나 태블릿에서 눌러 설치합니다 (디버그 빌드, arm64).
+          - 이 APK에는 AI 키가 없습니다. 손글씨 인식과 일정 찾기는 그대로 되고, AI 교정·정리는 설정 > AI에 Gemini API 키를 넣으면 켜집니다.
+          - 다른 PC에서 빌드한 버전이 깔려 있으면 서명이 달라 덮어 설치가 안 됩니다. 기존 앱을 지우고 설치합니다(노트가 지워집니다).
+          "@
+          $notes = ($notes -split "`n" | ForEach-Object { $_.TrimStart() }) -join "`n"
+          Set-Content -Path release_notes.md -Value $notes -Encoding utf8
+          gh release create "v$ver" "inkpick-v$ver-nokey.apk" --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "잉크픽 v$ver" --notes-file release_notes.md
