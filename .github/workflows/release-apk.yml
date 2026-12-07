@@ -97,6 +97,12 @@ jobs:
         if: steps.ver.outputs.exists == 'false'
         run: flutter test
 
+      # 깃허브 빌드 서버는 소스(D:)와 패키지 캐시(C:)가 다른 드라이브에 있어 코틀린 증분 컴파일이 실패한다. 꺼 둔다.
+      - name: 코틀린 증분 컴파일 끄기
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: Add-Content -Path android/gradle.properties -Value "`nkotlin.incremental=false"
+
       - name: APK 빌드 (디버그, arm64, AI 키 없음)
         if: steps.ver.outputs.exists == 'false'
         run: flutter build apk --debug --target-platform android-arm64
