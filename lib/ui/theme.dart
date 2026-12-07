@@ -1,0 +1,168 @@
+// 앱 전체에서 같이 쓰는 색과 테마.
+//
+// 밝은 화면과 어두운 화면에서 달라지는 색은 상수가 아니라 "지금 화면 밝기에 맞는 값"을 돌려주는 getter다.
+// 지금 밝기는 [AppColors.dark]에 들어 있고, main.dart가 테마가 바뀔 때마다 맞춰 놓는다.
+// 필기 종이와 그 위의 글씨는 어두운 화면에서도 밝은 종이 그대로 둔다(검은 펜 글씨가 보여야 하므로).
+import 'package:flutter/material.dart';
+
+class AppColors {
+  AppColors._();
+
+  /// 지금 어두운 화면인가
+  static bool dark = false;
+
+  static Color _pick(int light, int darkValue) => Color(dark ? darkValue : light);
+}
+
+/// 화면 모드 설정(자동/라이트/다크). 바뀌면 앱 전체가 다시 그려진다.
+final ValueNotifier<ThemeMode> appThemeMode = ValueNotifier<ThemeMode>(ThemeMode.system);
+
+ThemeMode themeModeFromName(String? name) {
+  if (name == 'light') return ThemeMode.light;
+  if (name == 'dark') return ThemeMode.dark;
+  return ThemeMode.system;
+}
+
+String themeModeName(ThemeMode mode) {
+  if (mode == ThemeMode.light) return 'light';
+  if (mode == ThemeMode.dark) return 'dark';
+  return 'system';
+}
+
+String themeModeLabel(ThemeMode mode) {
+  if (mode == ThemeMode.light) return '라이트';
+  if (mode == ThemeMode.dark) return '다크';
+  return '자동 (기기 설정에 맞춤)';
+}
+
+// ---------------------------------------------------------------- 밝기에 따라 바뀌는 색
+/// 화면 바탕
+Color get kBackground => AppColors._pick(0xFFF4F6F9, 0xFF111418);
+
+/// 카드·시트·입력 칸 바탕
+Color get kCard => AppColors._pick(0xFFFFFFFF, 0xFF1D2229);
+
+/// 본문 글자
+Color get kText => AppColors._pick(0xFF111827, 0xFFE9ECF1);
+
+/// 본문보다 한 단계 옅은 글자
+Color get kTextSoft => AppColors._pick(0xFF4B5563, 0xFFBAC2CE);
+
+/// 보조 글자(날짜, 설명)
+Color get kMuted => AppColors._pick(0xFF6B7280, 0xFF98A2B0);
+
+/// 아주 옅은 글자(줄 번호, 빈 화면 안내)
+Color get kFaint => AppColors._pick(0xFFB6BCC6, 0xFF667080);
+
+/// 구분선·테두리
+Color get kRule => AppColors._pick(0xFFDDE3EA, 0xFF2D343E);
+
+/// 글자·아이콘에 쓰는 강조색(어두운 화면에서는 남색이 안 보이므로 밝은 파랑)
+Color get kPrimaryFg => AppColors._pick(0xFF1F3864, 0xFF9DB9F2);
+
+/// 고른 항목의 바탕
+Color get kSelectedBg => AppColors._pick(0xFFE8EEF8, 0xFF28344D);
+
+/// 은은한 바탕(문서 화면의 띠 등)
+Color get kSubtleBg => AppColors._pick(0xFFF1F3F6, 0xFF191D23);
+
+/// 안내 띠(주황): 바탕과 글자
+Color get kOrangeSoft => AppColors._pick(0xFFFFF1E2, 0xFF3A2A17);
+Color get kOrangeDark => AppColors._pick(0xFF9A4B00, 0xFFF2B36B);
+
+/// 초록 표시(일정 수): 바탕과 글자
+Color get kGreenSoft => AppColors._pick(0xFFE3F2EA, 0xFF183226);
+Color get kGreenDark => AppColors._pick(0xFF1E6B4A, 0xFF7FD3A8);
+
+// ---------------------------------------------------------------- 밝기와 상관없는 색
+const Color kNavy = Color(0xFF1F3864); // 바탕으로 쓰는 남색(위에는 흰 글자)
+const Color kGreenDeep = Color(0xFF1E6B4A); // 바탕으로 쓰는 초록(위에는 흰 글자)
+const Color kPaper = Color(0xFFFCFCF8); // 필기 종이
+const Color kPaperRule = Color(0xFFDDE3EA); // 종이의 밑줄
+const Color kInk = Color(0xFF1A1A1A); // 종이 위의 글자
+const Color kLightBackground = Color(0xFFF4F6F9); // 항상 밝은 바탕(사용법 그림)
+const Color kLightMuted = Color(0xFF6B7280);
+const Color kGreen = Color(0xFF2E9E6B);
+const Color kRed = Color(0xFFC0392B);
+const Color kOrange = Color(0xFFE07B28);
+const Color kBlue = Color(0xFF2E75B6);
+const Color kNoSubject = Color(0xFFB0B7C3);
+const Color kStar = Color(0xFFE0A100);
+
+/// 과목 색상 후보 (ARGB 정수)
+const List<int> kSubjectPalette = [
+  0xFF2E75B6,
+  0xFF2E9E6B,
+  0xFFE07B28,
+  0xFF7A4FB5,
+  0xFFC0392B,
+  0xFF0E8FA8,
+  0xFF8D6E3F,
+  0xFF5B6B7A,
+];
+
+/// 펜 색상 (ARGB 정수): 검정, 파랑, 빨강, 초록, 주황, 보라, 분홍, 회색
+const List<int> kPenColors = [
+  0xFF1A1A1A,
+  0xFF1F5FBF,
+  0xFFC0392B,
+  0xFF1E8A4C,
+  0xFFE07B28,
+  0xFF7A4FB5,
+  0xFFD6408A,
+  0xFF6B7280,
+];
+
+/// 형광펜 색상 (ARGB 정수, 반투명): 노랑, 연두, 분홍, 하늘, 주황
+const List<int> kHighlighterColors = [
+  0x73FFE100,
+  0x735FE07A,
+  0x73FF7DB6,
+  0x7362BBFF,
+  0x73FFAB45,
+];
+
+/// 펜 굵기 선택지
+const List<double> kPenWidths = [2.2, 3.0, 4.5];
+
+/// 밝기별 테마. 색은 위의 getter와 같은 값을 쓰도록 여기서는 직접 적는다
+/// (테마를 만드는 시점에는 [AppColors.dark]가 아직 이 밝기로 맞춰지지 않았을 수 있다).
+ThemeData buildAppTheme([Brightness brightness = Brightness.light]) {
+  final dark = brightness == Brightness.dark;
+  final scheme = ColorScheme.fromSeed(seedColor: kNavy, brightness: brightness);
+  final background = Color(dark ? 0xFF111418 : 0xFFF4F6F9);
+  final card = Color(dark ? 0xFF1D2229 : 0xFFFFFFFF);
+  final text = Color(dark ? 0xFFE9ECF1 : 0xFF111827);
+  final rule = Color(dark ? 0xFF2D343E : 0xFFDDE3EA);
+  return ThemeData(
+    useMaterial3: true,
+    brightness: brightness,
+    colorScheme: scheme,
+    scaffoldBackgroundColor: background,
+    appBarTheme: AppBarTheme(
+      backgroundColor: background,
+      surfaceTintColor: Colors.transparent,
+      foregroundColor: text,
+      elevation: 0,
+      scrolledUnderElevation: 0.5,
+      titleTextStyle: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: text),
+    ),
+    cardTheme: CardThemeData(
+      elevation: 0,
+      color: card,
+      surfaceTintColor: Colors.transparent,
+      margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+    ),
+    dialogTheme: DialogThemeData(backgroundColor: card, surfaceTintColor: Colors.transparent),
+    bottomSheetTheme: BottomSheetThemeData(backgroundColor: card, surfaceTintColor: Colors.transparent),
+    popupMenuTheme: PopupMenuThemeData(color: card, surfaceTintColor: Colors.transparent),
+    snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
+    dividerTheme: DividerThemeData(color: rule, thickness: 1),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+    ),
+  );
+}

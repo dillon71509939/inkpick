@@ -1,0 +1,2023 @@
+// 필기 화면(핵심).
+//
+// 한 줄이 처리되는 순서
+//   펜 멈춤 → ① ML Kit 인식(기기) → 화면에 인식 결과 표시
+//           → ② LLM 교정 + 일정 찾기(서버, 켜져 있을 때만) → 교정 문장으로 교체
+//           → ③ 규칙 파서로 일정 판단(LLM이 찾은 일정은 보조)
+//           → ④ 일정이면 등록하고 아래 칩으로 알린다(취소 가능). 화면을 가리는 창은 띄우지 않는다.
+//
+// 화면은 두 가지: 필기(캔버스)와 문서(변환 텍스트·정리본).
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../db/app_database.dart';
+import '../models/models.dart';
+import '../parser/schedule_parser.dart';
+import '../recognition/ink_recognizer.dart';
+import '../services/app_settings.dart';
+import '../services/llm_service.dart';
+import '../services/schedule_decider.dart';
+import '../services/schedule_service.dart';
+import '../util/dates.dart';
+import '../util/doc_structure.dart';
+import '../util/folder_rules.dart';
+import '../util/ink_rows.dart';
+import 'confirm_cards_page.dart';
+import 'theme.dart';
+import 'widgets/event_editor.dart';
+import 'widgets/ink_canvas.dart';
+import 'widgets/note_menu.dart';
+import 'widgets/subject_picker.dart';
+import 'widgets/suggestion_chip.dart';
+
+class NoteEditorPage extends StatefulWidget {
+  final Note note;
+  final bool startInTextView;
+
+  const NoteEditorPage({super.key, required this.note, this.startInTextView = false});
+
+  @override
+  State<NoteEditorPage> createState() => _NoteEditorPageState();
+}
+
+/// LLM 분석을 기다리는 한 줄
+class _LlmJob {
+  final List<String> candidates; // 보낼 후보(맨 앞이 지금 화면에 보이는 인식 결과)
+  final int version; // 이 후보를 얻었을 때의 줄 버전(그 뒤 획이 바뀌면 결과를 버린다)
+  final bool realtime; // 필기 중이면 true(칩을 띄울 수 있음), 저장 중이면 false
+  final String mlText; // ML Kit 인식 결과(교정 전)
+  final ParseResult rule; // ML Kit 결과만으로 규칙 파서가 내린 해석(LLM이 실패했을 때 쓴다)
+  const _LlmJob(this.candidates, this.version, this.realtime, this.mlText, this.rule);
+}
+
+/// 실행 취소·다시 실행을 위한 편집 한 번(획을 더했거나 지웠거나)
+class _Edit {
+  final List<InkStroke> added;
+  final List<InkStroke> removed;
+  const _Edit({this.added = const <InkStroke>[], this.removed = const <InkStroke>[]});
+}
+
+/// 아래에 떠 있는 일정 칩의 내용
+class _ChipInfo {
+  final ScheduleChipKind kind;
+  final ParseResult result;
+  final int row;
+  final ScheduleEvent? event; // 이미 등록한 일정(ask일 때는 null)
+  const _ChipInfo(this.kind, this.result, this.row, [this.event]);
+}
+
+class _NoteEditorPageState extends State<NoteEditorPage> {
+  static const Duration _chipLifetime = Duration(seconds: 12);
+  static const double _eraserRadius = 14;
+
+  final AppDatabase _db = AppDatabase.instance;
+  final InkRecognizerService _recognizer = InkRecognizerService.instance;
+  final ScheduleService _service = ScheduleService();
+  final LlmService _llm = LlmService.instance;
+  final ScrollController _scroll = ScrollController();
+
+  // 키보드 입력(필기 화면 안에서 글자로 쓰기)
+  final TextEditingController _typeController = TextEditingController();
+  final FocusNode _typeFocus = FocusNode();
+  bool _typing = false; // 키보드 도구가 켜져 있는가
+  bool _typeOpen = false; // 입력 칸이 열려 있는가
+  List<int> _typeRows = const <int>[]; // 고치고 있는 줄 번호들(새로 쓰는 글이면 비어 있음)
+  int _typeLines = 1; // 입력 칸에 있는 줄 수
+  double _typeX = 0; // 입력 칸의 자리(캔버스 좌표)
+  double _typeY = 0;
+
+  late Note _note;
+  AppSettings _settings = AppSettings();
+  List<Subject> _subjects = <Subject>[];
+  DateTime? _semesterStart;
+  bool _loaded = false;
+  bool _modelReady = true;
+  bool _downloading = false;
+  bool _closing = false;
+  bool _docView = false;
+  bool _stylusNotified = false;
+
+  // 필기 상태
+  final List<_Edit> _undoStack = <_Edit>[];
+  final List<_Edit> _redoStack = <_Edit>[];
+  final Set<int> _dirtyRows = <int>{}; // 획이 바뀌어 다시 인식해야 하는 줄
+  final Map<int, int> _rowVersion = <int, int>{}; // 줄마다 획이 바뀐 횟수(늦게 온 결과 버리기용)
+  int _revision = 0; // 획 목록이 바뀐 횟수(캔버스가 다시 그릴지 판단)
+  int? _activeRow;
+  int? _lastEndMs; // 마지막 획이 끝난 시각
+  double? _lastEndX; // 마지막 획이 끝난 x좌표
+  int _recognizing = 0;
+  double _canvasWidth = 360;
+  int _penColor = kPenColors[0];
+  bool _highlighter = false; // 형광펜으로 긋는 중인가
+  int _highlighterColor = kHighlighterColors[0];
+  double _penWidth = kPenWidths[1];
+  bool _eraser = false;
+
+  // LLM
+  final Map<int, _LlmJob> _pendingLlm = <int, _LlmJob>{}; // 분석을 기다리는 줄
+  Future<void> _llmTail = Future<void>.value(); // 요청을 한 번에 하나씩 차례로 처리
+  int _llmActive = 0;
+  String? _llmError;
+  bool _llmErrorShown = false;
+  bool _batching = false; // 여러 줄을 한꺼번에 변환하는 중(줄마다 따로 보내지 않고 끝에 한 번에 보낸다)
+
+  // 일정
+  final Map<int, ScheduleEvent> _rowEvent = <int, ScheduleEvent>{}; // 줄 번호 → 그 줄에서 등록한 일정
+  final Map<int, ParseResult> _rowResult = <int, ParseResult>{}; // 줄 번호 → 가장 최근 해석(저장 시 확인 카드용)
+  _ChipInfo? _chip;
+
+  // 문서 보기
+  int _docTab = 0; // 0: 변환 텍스트, 1: 정리본
+  bool _showRaw = false; // 교정 전 인식 결과도 함께 보기
+  bool _tidying = false;
+
+  // 폴더: 사용자가 폴더를 직접 골랐으면 자동 분류가 그것을 바꾸지 않는다
+  bool _subjectTouched = false;
+  String? _classNotice; // 시간표로 폴더를 정했을 때 한 번 알려 줄 말
+
+  Timer? _idleTimer;
+  Timer? _chipTimer;
+  Timer? _saveTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _note = widget.note;
+    _docView = widget.startInTextView;
+    _typeController.addListener(_onTypeChanged);
+    _init();
+  }
+
+  Future<void> _init() async {
+    final settings = await AppSettings.load();
+    final subjects = await _db.subjects();
+    final semester = await _db.getSemester();
+    final ready = await _recognizer.isModelReady();
+    await _service.parser();
+    if (!mounted) return;
+    if (_note.strokes.isEmpty && _note.lines.isEmpty) {
+      _note.rowHeight = settings.rowHeight; // 새 노트는 설정의 줄 간격을 따른다
+    }
+    if (_note.id == null) {
+      // 새 노트: 시간표에 지금 수업이 있으면 그 과목의 폴더에 넣는다
+      if (_note.subjectId == null) {
+        try {
+          final now = currentClass(await _db.classSlots(), DateTime.now());
+          for (final s in subjects) {
+            if (now != null && s.id == now.subjectId) {
+              _note.subjectId = s.id;
+              _classNotice = '지금은 ${s.name} 수업 시간이라 "${s.name}" 폴더에 넣었습니다.';
+            }
+          }
+        } catch (_) {
+          // 시간표를 못 읽어도 필기는 계속한다
+        }
+      }
+      await _db.upsertNote(_note); // 일정 기록에 노트 id가 필요하다
+    }
+    // 예전 버전에서 저장한 획에는 줄 번호가 없다 → 계산해서 채운다.
+    // 획은 있는데 변환 텍스트가 없는 줄은 다시 인식 대상으로 올린다.
+    for (final s in _note.strokes) {
+      final row = _rowOf(s);
+      if (row >= 0 && !_note.lines.containsKey(row)) _dirtyRows.add(row);
+    }
+    // 이 노트에서 이미 등록한 일정을 줄 번호에 연결해 둔다(같은 줄을 고치면 그 일정을 고치기 위해)
+    final id = _note.id;
+    if (id != null) {
+      for (final e in await _db.eventsForNote(id)) {
+        final r = e.sourceRow;
+        if (r != null && e.type != EventType.review) _rowEvent[r] = e;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _settings = settings;
+      _subjects = subjects;
+      _semesterStart = semester?.startDate;
+      _penWidth = settings.penWidth;
+      _modelReady = ready;
+      _loaded = true;
+    });
+    final notice = _classNotice;
+    if (notice != null) {
+      _classNotice = null;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(notice), duration: Duration(seconds: 3)));
+    }
+    if (_docView && _dirtyRows.isNotEmpty) _recognizeDirty();
+  }
+
+  @override
+  void dispose() {
+    _idleTimer?.cancel();
+    _chipTimer?.cancel();
+    _saveTimer?.cancel();
+    _scroll.dispose();
+    _typeController.dispose();
+    _typeFocus.dispose();
+    super.dispose();
+  }
+
+  // ------------------------------------------------------------ 줄 계산
+  int _rowOf(InkStroke s) => s.row ??= s.rowFor(_note.rowHeight);
+
+  List<InkStroke> _strokesOfRow(int row) {
+    return [
+      for (final s in _note.strokes)
+        if (_rowOf(s) == row) s
+    ];
+  }
+
+  /// 캔버스의 줄 수. 쓴 곳 아래로 항상 여유 줄이 남도록 늘어난다.
+  int get _rowCount {
+    var bottom = 0.0;
+    for (final s in _note.strokes) {
+      if (s.points.isNotEmpty && s.maxY > bottom) bottom = s.maxY;
+    }
+    var last = (bottom / _note.rowHeight).ceil();
+    for (final e in _note.lines.entries) {
+      if (e.key > last) last = e.key;
+      final y = e.value.y;
+      if (y != null && (y / _note.rowHeight).ceil() + 1 > last) last = (y / _note.rowHeight).ceil() + 1;
+    }
+    if (_typeOpen) {
+      final end = (_typeY / _note.rowHeight).ceil() + _typeLines;
+      if (end > last) last = end;
+    }
+    final need = last + 12;
+    return need < 40 ? 40 : need;
+  }
+
+  /// 어떤 줄의 글씨가 차지한 세로 범위(위, 아래). 획이 없으면 null.
+  (double, double)? _bandOf(int? row) {
+    if (row == null || row < 0) return null;
+    var top = double.infinity;
+    var bottom = double.negativeInfinity;
+    for (final s in _note.strokes) {
+      if (_rowOf(s) != row || s.points.isEmpty) continue;
+      if (s.minY < top) top = s.minY;
+      if (s.maxY > bottom) bottom = s.maxY;
+    }
+    return top.isFinite ? (top, bottom) : null;
+  }
+
+  /// 어떤 줄의 획이 바뀌었음을 표시한다.
+  void _touchRow(int row) {
+    if (row < 0) return; // 그림 획은 인식하지 않는다
+    _rowVersion[row] = (_rowVersion[row] ?? 0) + 1;
+    _dirtyRows.add(row);
+    final line = _note.lines[row];
+    if (line != null) line.manual = false;
+    _activeRow = row;
+  }
+
+  // ------------------------------------------------------------ 획 이벤트
+  void _onStrokeEnd(InkStroke s) {
+    // 밑줄 칸이 아니라, 이미 쓴 글씨가 차지한 범위를 보고 줄을 정한다(화살표·동그라미는 -1)
+    // 형광펜은 글씨가 아니므로 줄에 넣지 않는다(인식하지 않는다).
+    var row = s.isHighlighter
+        ? kDrawingRow
+        : assignLine(
+      stroke: s,
+      rowHeight: _note.rowHeight,
+      bands: buildBands(_note.strokes),
+      activeRow: _activeRow,
+      lastEndMs: _lastEndMs,
+      lastEndX: _lastEndX,
+    );
+    // 키보드로 쓴 줄과 번호가 겹치면 다른 번호를 준다(손글씨 인식 결과가 그 글을 덮어쓰지 않게)
+    if (row >= 0 && (_note.lines[row]?.typed ?? false) && _strokesOfRow(row).isEmpty) {
+      row = freeRowFor(row * _note.rowHeight, _note.rowHeight, _usedRows());
+    }
+    s.row = row;
+    _lastEndMs = s.points.last.t;
+    _lastEndX = s.points.last.x;
+    setState(() {
+      _note.strokes.add(s);
+      _undoStack.add(_Edit(added: <InkStroke>[s]));
+      _redoStack.clear();
+      _touchRow(row);
+      _revision++;
+    });
+    _scheduleAutosave();
+    _restartIdle();
+  }
+
+  // ------------------------------------------------------------ 키보드 입력
+  /// 지금 쓰고 있는 줄 번호들(손글씨 줄 + 글자가 있는 줄)
+  Set<int> _usedRows() {
+    final used = <int>{..._note.lines.keys};
+    for (final s in _note.strokes) {
+      final r = _rowOf(s);
+      if (r >= 0) used.add(r);
+    }
+    return used;
+  }
+
+  /// 키보드로 쓴 글자의 크기(줄 간격에 맞춘다)
+  double get _typeFontSize => (_note.rowHeight * 0.38).clamp(16.0, 24.0);
+
+  void _toggleTyping() {
+    if (_typing) {
+      _commitTyping();
+      FocusScope.of(context).unfocus();
+    }
+    setState(() {
+      _typing = !_typing;
+      _eraser = false;
+      _chip = _typing ? null : _chip;
+    });
+  }
+
+  /// 캔버스의 [p] 자리에 입력 칸을 연다. 밑줄 칸에 맞춰 놓는다.
+  void _typeAt(Offset p) {
+    _commitTyping();
+    final rowH = _note.rowHeight;
+    var x = p.dx < 16 ? 16.0 : p.dx;
+    if (x > _canvasWidth - 140) x = _canvasWidth - 140; // 오른쪽 끝에서는 쓸 자리가 남게 당긴다
+    if (x < 16) x = 16;
+    final y = (p.dy / rowH).floor() * rowH;
+    _openTypeBox(x, y < 0 ? 0 : y, const <int>[], '');
+  }
+
+  /// 이미 쓴 글을 고친다. 바로 위아래로 이어진 줄들은 한 덩어리로 같이 연다.
+  void _editTyped(int row) {
+    final line = _note.lines[row];
+    if (line == null || !line.typed) return;
+    _commitTyping();
+    final rows = typedBlock(_note.lines, row, _note.rowHeight);
+    final first = _note.lines[rows.first]!;
+    _openTypeBox(first.x!, first.y!, rows, [for (final r in rows) _note.lines[r]!.text].join('\n'));
+  }
+
+  void _openTypeBox(double x, double y, List<int> rows, String text) {
+    setState(() {
+      _typeOpen = true;
+      _typeRows = rows;
+      _typeX = x;
+      _typeY = y;
+      _typeLines = '\n'.allMatches(text).length + 1;
+      _typeController.text = text;
+      _typeController.selection = TextSelection.collapsed(offset: text.length);
+    });
+    _typeFocus.requestFocus();
+  }
+
+  /// 입력 칸에서 줄이 늘거나 줄면 종이 길이를 맞추고, 쓰는 줄이 화면 밖이면 따라 내려간다.
+  void _onTypeChanged() {
+    if (!_typeOpen) return;
+    final lines = '\n'.allMatches(_typeController.text).length + 1;
+    if (lines == _typeLines) return;
+    setState(() => _typeLines = lines);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients || !_typeOpen) return;
+      final bottom = _typeY + (_typeLines + 1) * _note.rowHeight;
+      final visible = _scroll.offset + _scroll.position.viewportDimension;
+      if (bottom > visible) _scrollBy(bottom - visible);
+    });
+  }
+
+  /// 입력 칸의 글을 노트에 넣고 칸을 닫는다. 입력 칸의 한 줄이 노트의 한 줄이 된다.
+  /// 엔터는 입력 칸 안에서 줄만 바꾼다(줄마다 칸을 새로 열지 않는다).
+  void _commitTyping() {
+    if (!_typeOpen) return;
+    final rowH = _note.rowHeight;
+    final placed = splitTypedLines(_typeController.text);
+    final old = _typeRows;
+    final changed = <(int, String)>[];
+    setState(() {
+      final before = <int, String>{
+        for (final r in old)
+          if (_note.lines[r] != null) r: _note.lines[r]!.text
+      };
+      for (final r in old) {
+        _note.lines.remove(r);
+      }
+      final used = _usedRows();
+      for (var k = 0; k < placed.length; k++) {
+        final (index, text) = placed[k];
+        final y = _typeY + index * rowH;
+        // 고치던 줄은 원래 번호를 차례로 다시 쓰고(등록한 일정과의 연결이 유지된다), 늘어난 줄은 새 번호를 받는다
+        final row = k < old.length ? old[k] : freeRowFor(y, rowH, used);
+        used.add(row);
+        _note.lines[row] = NoteLine(text, manual: true, x: _typeX, y: y);
+        _dirtyRows.remove(row);
+        if (before[row] != text) changed.add((row, text));
+      }
+      for (var k = placed.length; k < old.length; k++) {
+        _rowResult.remove(old[k]); // 지워진 줄
+      }
+      _typeOpen = false;
+      _typeRows = const <int>[];
+      _typeLines = 1;
+    });
+    _typeController.clear();
+    _scheduleAutosave();
+    for (final (row, text) in changed) {
+      _scheduleTyped(row, text);
+    }
+  }
+
+  /// 키보드로 쓴 줄에서도 손글씨와 같은 방식으로 일정을 찾는다.
+  Future<void> _scheduleTyped(int row, String text) async {
+    try {
+      final rule = await _service.interpret(<String>[text]);
+      if (!mounted || _note.lines[row]?.text != text) return;
+      await _handleSchedule(row, rule, true);
+    } catch (e) {
+      debugPrint('일정 처리 실패: $e');
+    }
+  }
+
+  void _onErase(Offset p) {
+    final hit = <InkStroke>[];
+    for (final s in _note.strokes) {
+      if (s.points.isEmpty) continue;
+      // 지우개에서 먼 획은 점을 하나하나 볼 필요 없다
+      if (p.dy < s.minY - _eraserRadius || p.dy > s.maxY + _eraserRadius) continue;
+      if (p.dx < s.minX - _eraserRadius || p.dx > s.maxX + _eraserRadius) continue;
+      for (final q in s.points) {
+        final dx = q.x - p.dx;
+        final dy = q.y - p.dy;
+        if (dx * dx + dy * dy <= _eraserRadius * _eraserRadius) {
+          hit.add(s);
+          break;
+        }
+      }
+    }
+    if (hit.isEmpty) return;
+    setState(() {
+      for (final s in hit) {
+        _note.strokes.remove(s);
+        _touchRow(_rowOf(s));
+      }
+      _undoStack.add(_Edit(removed: hit));
+      _redoStack.clear();
+      _revision++;
+    });
+    _scheduleAutosave();
+    _restartIdle();
+  }
+
+  /// 편집 한 번을 되돌리거나(reverse=true) 다시 적용한다.
+  void _applyEdit(_Edit edit, {required bool reverse}) {
+    final toRemove = reverse ? edit.added : edit.removed;
+    final toAdd = reverse ? edit.removed : edit.added;
+    setState(() {
+      for (final s in toRemove) {
+        _note.strokes.remove(s);
+        _touchRow(_rowOf(s));
+      }
+      for (final s in toAdd) {
+        _note.strokes.add(s);
+        _touchRow(_rowOf(s));
+      }
+      _revision++;
+    });
+    _scheduleAutosave();
+    _restartIdle();
+  }
+
+  void _undo() {
+    if (_undoStack.isEmpty) return;
+    final edit = _undoStack.removeLast();
+    _redoStack.add(edit);
+    _applyEdit(edit, reverse: true);
+  }
+
+  void _redo() {
+    if (_redoStack.isEmpty) return;
+    final edit = _redoStack.removeLast();
+    _undoStack.add(edit);
+    _applyEdit(edit, reverse: false);
+  }
+
+  void _onStylusSeen() {
+    if (_stylusNotified || _settings.penOnly) return;
+    _stylusNotified = true;
+    setState(() => _settings.penOnly = true);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('펜을 감지했습니다. 이제 손가락은 스크롤만 합니다.'), duration: Duration(seconds: 2)),
+    );
+  }
+
+  void _scrollBy(double dy) {
+    if (!_scroll.hasClients) return;
+    final max = _scroll.position.maxScrollExtent;
+    var next = _scroll.offset + dy;
+    if (next < 0) next = 0;
+    if (next > max) next = max;
+    _scroll.jumpTo(next);
+  }
+
+  /// 형광펜 굵기: 글씨 한 줄을 덮을 만큼(줄 간격에 맞춘다)
+  double get _highlighterWidth => (_note.rowHeight * 0.36).clamp(12.0, 26.0);
+
+  void _usePen(int color) {
+    if (_typing) _toggleTyping(); // 펜을 고르면 키보드 입력을 끝낸다
+    setState(() {
+      _penColor = color;
+      _highlighter = false;
+      _eraser = false;
+    });
+  }
+
+  void _useHighlighter([int? color]) {
+    if (_typing) _toggleTyping();
+    setState(() {
+      if (color != null) _highlighterColor = color;
+      _highlighter = true;
+      _eraser = false;
+    });
+  }
+
+  /// 펜 색과 형광펜 색을 고르는 창
+  Future<void> _choosePen() async {
+    Widget dot(int color, bool selected, VoidCallback onTap, {bool highlighter = false}) {
+      return Semantics(
+        button: true,
+        selected: selected,
+        child: InkWell(
+          customBorder: CircleBorder(),
+          onTap: onTap,
+          child: Container(
+            margin: EdgeInsets.all(6),
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              // 형광펜은 종이 위에서의 색을 보여 주려고 흰 바탕에 겹쳐 칠한다
+              color: highlighter ? Color.alphaBlend(Color(color), Colors.white) : Color(color),
+              shape: highlighter ? BoxShape.rectangle : BoxShape.circle,
+              borderRadius: highlighter ? BorderRadius.circular(10) : null,
+              border: Border.all(color: selected ? Color(0xFFFFB300) : kRule, width: selected ? 3.5 : 1),
+            ),
+          ),
+        ),
+      );
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      backgroundColor: kCard,
+      builder: (BuildContext ctx) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('펜', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+              Wrap(
+                children: [
+                  for (final c in kPenColors)
+                    dot(c, !_highlighter && _penColor == c, () {
+                      Navigator.of(ctx).pop();
+                      _usePen(c);
+                    }),
+                ],
+              ),
+              SizedBox(height: 10),
+              Text('형광펜', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+              Wrap(
+                children: [
+                  for (final c in kHighlighterColors)
+                    dot(c, _highlighter && _highlighterColor == c, () {
+                      Navigator.of(ctx).pop();
+                      _useHighlighter(c);
+                    }, highlighter: true),
+                ],
+              ),
+              SizedBox(height: 6),
+              Text('형광펜으로 그은 선은 글씨로 인식하지 않습니다.', style: TextStyle(fontSize: 12, color: kMuted)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _cyclePenWidth() {
+    var i = 0;
+    for (var k = 0; k < kPenWidths.length; k++) {
+      if ((kPenWidths[k] - _penWidth).abs() < 0.01) i = k;
+    }
+    final next = kPenWidths[(i + 1) % kPenWidths.length];
+    setState(() {
+      _penWidth = next;
+      _eraser = false;
+    });
+    _settings.penWidth = next;
+    _db.setSetting('pen_width', '$next');
+  }
+
+  // ------------------------------------------------------------ 자동 저장·펜 멈춤 감지
+  void _scheduleAutosave() {
+    _saveTimer?.cancel();
+    _saveTimer = Timer(Duration(seconds: 1), () {
+      _note.updatedAt = DateTime.now();
+      _db.upsertNote(_note);
+    });
+  }
+
+  /// 디바운스: 획이 끝날 때마다 타이머를 다시 건다. 펜이 idleMs 동안 멈춰야 한 번 실행된다.
+  void _restartIdle() {
+    _idleTimer?.cancel();
+    _idleTimer = Timer(Duration(milliseconds: _settings.idleMs), () {
+      if (!mounted || _closing) return;
+      _recognizeDirty();
+    });
+  }
+
+  /// 아직 변환하지 않은 줄을 위에서부터 모두 인식한다(인식기는 요청을 차례로 처리한다).
+  void _recognizeDirty() {
+    if (!_modelReady) {
+      final row = _activeRow;
+      if (row != null) _recognizeRow(row, realtime: true); // 모델이 그 사이 준비됐는지 확인
+      return;
+    }
+    final rows = _dirtyRows.toList()..sort();
+    for (final r in rows) {
+      _recognizeRow(r, realtime: true);
+    }
+  }
+
+  // ------------------------------------------------------------ ① 인식
+  /// 바로 윗줄의 글(없으면 빈 문자열). 인식기와 LLM에 문맥으로 준다.
+  String _previousLine(int row) {
+    var best = -1;
+    for (final r in _note.lines.keys) {
+      if (r < row && r > best && _note.lines[r]!.text.trim().isNotEmpty) best = r;
+    }
+    return best < 0 ? '' : _note.lines[best]!.text.trim();
+  }
+
+  Future<void> _recognizeRow(int row, {required bool realtime}) async {
+    final strokes = _strokesOfRow(row);
+    if (strokes.isEmpty) {
+      // 획을 모두 지운 줄: 직접 입력한 글이 아니면 텍스트도 지운다
+      final line = _note.lines[row];
+      if (line != null && !line.manual) _note.lines.remove(row);
+      _dirtyRows.remove(row);
+      _rowResult.remove(row);
+      if (mounted) setState(() {});
+      return;
+    }
+    final version = _rowVersion[row] ?? 0;
+    if (mounted) setState(() => _recognizing++);
+    // 인식기에 "글씨가 놓인 칸"을 알려 준다: 이 줄의 글씨가 실제로 차지한 범위
+    final band = _bandOf(row);
+    final top = band == null ? row * _note.rowHeight : band.$1 - 8;
+    final height = band == null ? _note.rowHeight : (band.$2 - band.$1) + 16;
+    final candidates = await _recognizer.recognize(
+      strokes,
+      areaWidth: _canvasWidth,
+      areaHeight: height,
+      offsetY: top,
+      preContext: _previousLine(row),
+    );
+    if (!mounted) return;
+    setState(() => _recognizing--);
+    if ((_rowVersion[row] ?? 0) != version) return; // 그 사이 획이 바뀌었으면 이 결과는 버린다
+
+    if (candidates.isEmpty) {
+      if (_recognizer.lastError != null) {
+        final ready = await _recognizer.isModelReady();
+        if (!mounted) return;
+        setState(() => _modelReady = ready);
+      }
+      // 이 줄은 읽지 못했지만, 먼저 읽힌 다른 줄이 분석을 기다리고 있으면 보낸다
+      if (!_closing && _recognizing == 0 && _pendingLlm.isNotEmpty) _flushLlm();
+      return;
+    }
+
+    final rule = await _service.interpret(candidates);
+    if (!mounted) return;
+    if ((_rowVersion[row] ?? 0) != version) return;
+
+    // 규칙 파서가 일정으로 읽은 후보가 있으면 그 후보를 줄의 텍스트로 삼는다
+    final text = rule.isSuggestible ? rule.raw.trim() : candidates.first;
+    setState(() {
+      _note.lines[row] = NoteLine(text);
+      _dirtyRows.remove(row);
+    });
+    _scheduleAutosave();
+
+    if (_settings.llmReady) {
+      // LLM 대기열에 올린다. 일정은 분석이 끝난 뒤에 판단한다.
+      final ordered = <String>[text];
+      for (final c in candidates) {
+        if (!ordered.contains(c)) ordered.add(c);
+      }
+      _pendingLlm[row] = _LlmJob(ordered, version, realtime, text, rule);
+      // 인식 중인 줄이 더 있으면 기다렸다가 한 번에 묶어 보낸다. 저장 중에는 저장 쪽에서 한 번에 보낸다.
+      if (!_closing && !_batching && _recognizing == 0) _flushLlm();
+      return;
+    }
+    await _handleSchedule(row, rule, realtime);
+  }
+
+  // ------------------------------------------------------------ ② LLM 교정 + 일정 찾기
+  /// 대기열에 쌓인 줄을 한 번의 요청으로 분석한다. 요청이 겹치지 않게 앞 요청 뒤에 이어 붙인다.
+  Future<void> _flushLlm() {
+    // 한 번의 분석이 실패해도 줄이 끊기지 않게 오류는 여기서 삼킨다(그 줄은 인식 결과 그대로 남는다)
+    _llmTail = _llmTail.then((_) => _runLlmBatch()).catchError((Object e) {
+      debugPrint('LLM 분석 실패: $e');
+    });
+    return _llmTail;
+  }
+
+  Future<void> _runLlmBatch() async {
+    if (_pendingLlm.isEmpty || !mounted) return;
+    final jobs = Map<int, _LlmJob>.of(_pendingLlm);
+    _pendingLlm.clear();
+    final rows = jobs.keys.toList()..sort();
+
+    // 문맥: 분석할 첫 줄보다 위에 있는 줄 가운데 마지막 5줄
+    var contextLines = <String>[];
+    for (final r in _note.sortedRows) {
+      if (r >= rows.first) break;
+      final t = _note.lines[r]!.text.trim();
+      if (t.isNotEmpty) contextLines.add(t);
+    }
+    if (contextLines.length > 5) contextLines = contextLines.sublist(contextLines.length - 5);
+
+    setState(() => _llmActive++);
+    var results = <int, LlmLineResult>{};
+    try {
+      results = await _llm.analyzeLines(
+        apiKey: _settings.effectiveLlmKey,
+        model: _settings.llmModel,
+        lines: [for (final r in rows) LlmLine(r, jobs[r]!.candidates)],
+        contextLines: contextLines,
+        subjects: _subjects,
+        semesterStart: _semesterStart,
+      );
+    } catch (_) {
+      // 분석은 실패해도 필기와 인식에 영향을 주지 않는다
+    }
+    if (!mounted) return;
+    final error = results.isEmpty ? _llm.lastError : null;
+    setState(() {
+      _llmActive--;
+      _llmError = error;
+    });
+    if (error == null) {
+      _llmErrorShown = false;
+    } else if (!_llmErrorShown && !_closing) {
+      _llmErrorShown = true;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('AI 교정을 하지 못해 인식 결과만 표시합니다: $error')),
+      );
+    }
+
+    for (final row in rows) {
+      final job = jobs[row]!;
+      if ((_rowVersion[row] ?? 0) != job.version) continue; // 그 사이 획이 바뀐 줄
+      final line = _note.lines[row];
+      if (line == null || line.manual) continue; // 지워졌거나 사용자가 직접 고친 줄
+      final result = results[row];
+      if (result == null) {
+        // LLM 결과가 없는 줄은 ML Kit 결과만으로 판단한다
+        await _handleSchedule(row, job.rule, job.realtime);
+        if (!mounted) return;
+        continue;
+      }
+      final corrected = result.text;
+      if (corrected != null) {
+        setState(() => _note.lines[row] = NoteLine(corrected, raw: job.mlText));
+      }
+      final finalText = corrected ?? job.mlText;
+      // ③ 교정된 문장을 먼저, 그다음 원래 후보들을 규칙 파서에 준다
+      final rule = await _service.interpret(<String>[finalText, ...job.candidates]);
+      if (!mounted) return;
+      final decided = decideSchedule(
+        rule: rule,
+        llm: result.schedule,
+        text: finalText,
+        subjects: _subjects,
+      );
+      await _handleSchedule(row, decided, job.realtime);
+      if (!mounted) return;
+    }
+    if (!_closing) _scheduleAutosave();
+  }
+
+  // ------------------------------------------------------------ ④ 일정 등록·제안
+  bool _sameSchedule(ScheduleEvent e, ParseResult r) {
+    final d = r.date;
+    if (d == null) return true;
+    if (e.type != (r.type ?? e.type) || e.hasTime != r.hasTime) return false;
+    if (r.hasTime) return e.date == d;
+    return sameDay(e.date, d);
+  }
+
+  Future<void> _handleSchedule(int row, ParseResult parsed, bool realtime) async {
+    // 시각만 적힌 줄은 앞줄의 날짜를 이어받는다("다음주 목요일 일정" 아래의 "09시~12시 …")
+    var result = parsed;
+    try {
+      result = await _service.withContext(_note, row, parsed);
+    } catch (e) {
+      debugPrint('앞줄 날짜 이어받기 실패: $e');
+    }
+    _rowResult[row] = result; // 저장할 때 확인 카드에서 다시 쓴다
+    if (!result.isSuggestible || !realtime || _closing || !_settings.suggestEnabled) return;
+    final id = _note.id;
+    if (id == null) return;
+    try {
+      await _registerOrAsk(id, row, result);
+    } catch (e) {
+      // 등록에 실패해도 필기는 계속된다. 저장할 때 확인 카드에서 다시 등록할 수 있다.
+      debugPrint('일정 처리 실패: $e');
+    }
+  }
+
+  Future<void> _registerOrAsk(int id, int row, ParseResult result) async {
+    // 이 줄에서 이미 등록한 일정이 있으면: 내용이 달라졌을 때만 그 일정을 고친다
+    final existing = _rowEvent[row];
+    if (existing != null) {
+      if (!_settings.autoRegister || _sameSchedule(existing, result)) return;
+      await _service.reviseEvent(existing, result, settings: _settings);
+      if (!mounted) return;
+      _showChip(_ChipInfo(ScheduleChipKind.updated, result, row, existing));
+      return;
+    }
+
+    // 같은 줄에서 같은 해석을 이미 보여 줬으면(닫았거나 취소했으면) 다시 묻지 않는다
+    final ok = await _service.shouldSuggest(noteId: id, row: row, result: result);
+    if (!mounted || !ok) return;
+
+    if (_settings.autoRegister && !result.fromLlm) {
+      // 규칙 파서가 읽은 일정은 바로 등록하고, 칩에서 취소할 수 있게 한다
+      final event = await _service.accept(result, noteId: id, row: row, settings: _settings);
+      if (!mounted) return;
+      _rowEvent[row] = event;
+      if (_note.subjectId == null && event.subjectId != null) _note.subjectId = event.subjectId;
+      _showChip(_ChipInfo(ScheduleChipKind.registered, result, row, event));
+      _scheduleAutosave();
+    } else {
+      // LLM만 찾은 일정이거나 자동 등록을 껐으면 물어본다
+      _showChip(_ChipInfo(ScheduleChipKind.ask, result, row));
+    }
+  }
+
+  void _showChip(_ChipInfo info) {
+    _chipTimer?.cancel();
+    setState(() => _chip = info);
+    _chipTimer = Timer(_chipLifetime, _dismissChip);
+  }
+
+  void _dismissChip() {
+    _chipTimer?.cancel();
+    if (!mounted) return;
+    setState(() => _chip = null);
+  }
+
+  /// 칩의 버튼: ask면 등록, registered·updated면 그 일정을 지운다.
+  Future<void> _onChipAction() async {
+    final info = _chip;
+    if (info == null) return;
+    _dismissChip();
+    if (info.kind == ScheduleChipKind.ask) {
+      await _acceptSuggestion(info);
+      return;
+    }
+    final event = info.event;
+    if (event == null) return;
+    await _service.remove(event);
+    if (!mounted) return;
+    setState(() => _rowEvent.remove(info.row));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('일정 등록을 취소했습니다.'), duration: Duration(seconds: 2)),
+    );
+  }
+
+  Future<void> _acceptSuggestion(_ChipInfo info) async {
+    final r = info.result;
+    Subject? chosen;
+    var learn = false;
+    if (r.subject == null && _subjects.isNotEmpty) {
+      final choice = await pickSubject(context, subjects: _subjects, hint: r.subjectHint);
+      if (!mounted) return;
+      if (choice == null) {
+        _showChip(info); // 고르지 않고 닫으면 칩을 다시 보여 준다
+        return;
+      }
+      chosen = choice.subject;
+      learn = choice.learnAlias && chosen != null;
+    }
+    final event = await _service.accept(
+      r,
+      noteId: _note.id,
+      row: info.row,
+      chosenSubject: chosen,
+      subjectChosen: chosen != null,
+      learnAlias: learn,
+      promptCalendar: true, // 사용자가 직접 눌렀으므로 권한이 없으면 물어본다
+      settings: _settings,
+    );
+    final subjects = learn ? await _db.subjects() : _subjects;
+    if (!mounted) return;
+    setState(() {
+      _subjects = subjects;
+      _rowEvent[info.row] = event;
+      if (_note.subjectId == null && event.subjectId != null) _note.subjectId = event.subjectId;
+    });
+    _scheduleAutosave();
+    final synced = event.calendarEventId != null ? ' · 캘린더에도 추가' : '';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('${fmtMd(event.date)} ${event.title} 등록$synced'), duration: Duration(seconds: 2)),
+    );
+  }
+
+  /// 줄에 연결된 일정을 고치거나 지운다(문서 보기에서 일정 아이콘을 눌렀을 때).
+  Future<void> _editRowEvent(int row) async {
+    final event = _rowEvent[row];
+    if (event == null) return;
+    final result = await showEventEditor(context, event: event, subjects: _subjects);
+    if (result == null || !mounted) return;
+    if (result.deleted) {
+      await _service.remove(event);
+      if (!mounted) return;
+      setState(() => _rowEvent.remove(row));
+      return;
+    }
+    await _service.saveEvent(event, settings: _settings, promptCalendar: true);
+    if (mounted) setState(() {});
+  }
+
+  // ------------------------------------------------------------ 모델 다운로드
+  Future<void> _downloadModel() async {
+    setState(() => _downloading = true);
+    final ok = await _recognizer.downloadModel();
+    if (!mounted) return;
+    setState(() {
+      _downloading = false;
+      _modelReady = ok;
+    });
+    if (ok) {
+      for (final s in _note.strokes) {
+        final r = _rowOf(s);
+        if (r >= 0) _dirtyRows.add(r);
+      }
+      _recognizeDirty();
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('모델을 받지 못했습니다: ${_recognizer.lastError ?? '네트워크를 확인해 주세요'}')),
+      );
+    }
+  }
+
+  // ------------------------------------------------------------ 저장하고 닫기
+  Future<void> _saveAndClose() async {
+    if (_closing) return;
+    _commitTyping(); // 입력 칸에 쓰던 글이 있으면 먼저 노트에 넣는다
+    setState(() {
+      _closing = true;
+      _chip = null;
+    });
+    _idleTimer?.cancel();
+    _chipTimer?.cancel();
+    _saveTimer?.cancel();
+    try {
+      await _saveAndCloseBody();
+    } catch (e) {
+      // 저장 중 오류가 나도 화면이 멈추지 않게 한다
+      if (!mounted) return;
+      setState(() => _closing = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('저장하지 못했습니다: $e')));
+    }
+  }
+
+  /// 아직 변환하지 않은 줄을 모두 변환하고, LLM 분석까지 끝날 때까지 기다린다.
+  Future<void> _convertAll() async {
+    final rows = _dirtyRows.toList()..sort();
+    _batching = true;
+    try {
+      for (final row in rows) {
+        await _recognizeRow(row, realtime: false);
+        if (!mounted) return;
+      }
+    } finally {
+      _batching = false;
+    }
+    if (_settings.llmReady || _pendingLlm.isNotEmpty) {
+      await _flushLlm(); // 진행 중인 분석을 기다리고, 남은 줄을 한 번에 보낸다
+    }
+  }
+
+  Future<void> _saveAndCloseBody() async {
+    await _convertAll();
+    if (!mounted) return;
+    _saveTimer?.cancel();
+
+    if (_note.isBlank) {
+      final id = _note.id;
+      if (id != null) await _db.deleteNote(id); // 빈 노트는 남기지 않는다
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+      return;
+    }
+
+    if (_note.title.trim().isEmpty) {
+      final first = _note.text.split('\n').first.trim();
+      if (first.isEmpty) {
+        _note.title = '필기 노트 ${fmtStamp(DateTime.now())}';
+      } else {
+        _note.title = first.length > 30 ? first.substring(0, 30) : first;
+      }
+    }
+    // 자동 분류: 폴더를 정하지 않은 노트는 글에 가장 많이 나온 과목의 폴더에 넣는다
+    if (_note.subjectId == null && !_subjectTouched) {
+      final guess = suggestSubject(title: _note.title, text: _note.text, subjects: _subjects);
+      if (guess != null) _note.subjectId = guess.id;
+    }
+    _note.updatedAt = DateTime.now();
+    await _db.upsertNote(_note);
+
+    // 필기 중에 등록되지 않은 일정이 남아 있으면 확인 카드로 보여 준다
+    final found = await _service.analyzeNote(_note, decided: _rowResult);
+    if (!mounted) return;
+    // 날짜나 종류가 빠진 줄은 처음 한 번만 물어본다(그 뒤로는 플래너의 '확인이 필요한 일정'에 남는다)
+    final pending = await _service.pendingForNote(_note, onlyNew: true);
+    if (!mounted) return;
+    if (found.isNotEmpty || pending.isNotEmpty) {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ConfirmCardsPage(
+            note: _note,
+            results: found,
+            pending: [for (final p in pending) (p.row, p.result)],
+          ),
+        ),
+      );
+      if (!mounted) return;
+    }
+    Navigator.of(context).pop(true);
+  }
+
+  // ------------------------------------------------------------ 문서 보기 동작
+  void _toggleView() {
+    _commitTyping();
+    setState(() {
+      _docView = !_docView;
+      _chip = null;
+    });
+    if (_docView && _dirtyRows.isNotEmpty) _recognizeDirty();
+  }
+
+  Future<String?> _askText({required String title, required String initial, String? hintText}) async {
+    final controller = TextEditingController(text: initial);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLines: null,
+          decoration: InputDecoration(hintText: hintText),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: Text('취소')),
+          FilledButton(onPressed: () => Navigator.of(ctx).pop(controller.text), child: Text('확인')),
+        ],
+      ),
+    );
+    return result;
+  }
+
+  Future<void> _renameNote() async {
+    final t = await _askText(title: '노트 제목', initial: _note.title, hintText: '비워 두면 첫 줄이 제목이 됩니다');
+    if (t == null || !mounted) return;
+    setState(() => _note.title = t.trim());
+    _scheduleAutosave();
+  }
+
+  Future<void> _editLine(int row) async {
+    final current = _note.lines[row]?.text ?? '';
+    final t = await _askText(title: '이 줄 고치기', initial: current);
+    if (t == null || !mounted) return;
+    setState(() {
+      if (t.trim().isEmpty) {
+        _note.lines.remove(row);
+      } else {
+        // 키보드로 쓴 줄이면 필기 화면에서의 자리를 그대로 둔다
+        final old = _note.lines[row];
+        _note.lines[row] = NoteLine(t.trim(), manual: true, x: old?.x, y: old?.y);
+      }
+      _dirtyRows.remove(row);
+      _rowResult.remove(row);
+    });
+    _scheduleAutosave();
+  }
+
+  Future<void> _addLine() async {
+    final t = await _askText(title: '줄 추가', initial: '', hintText: '예: 담주 수 데구 과제');
+    if (t == null || t.trim().isEmpty || !mounted) return;
+    var next = 0;
+    for (final r in _note.lines.keys) {
+      if (r >= next) next = r + 1;
+    }
+    for (final s in _note.strokes) {
+      final r = _rowOf(s);
+      if (r >= next) next = r + 1;
+    }
+    setState(() => _note.lines[next] = NoteLine(t.trim(), manual: true));
+    _scheduleAutosave();
+  }
+
+  Future<void> _chooseSubject() async {
+    final choice = await pickSubject(context, subjects: _subjects, selectedId: _note.subjectId);
+    if (choice == null || !mounted) return;
+    setState(() {
+      _note.subjectId = choice.subject?.id;
+      _subjectTouched = true;
+    });
+    _scheduleAutosave();
+  }
+
+  Subject? _subjectOf(int? id) {
+    if (id == null) return null;
+    for (final s in _subjects) {
+      if (s.id == id) return s;
+    }
+    return null;
+  }
+
+  Future<void> _copyText() async {
+    // 변환 텍스트는 필기의 형식(들여쓰기, 목록, 제목)을 살려서 복사한다
+    final text = (_docTab == 1 && _note.doc.isNotEmpty) ? _note.doc : structuredTextOf(_note, markEmphasis: false);
+    if (text.trim().isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('복사했습니다.'), duration: Duration(seconds: 2)),
+    );
+  }
+
+  /// 줄별 인식 결과와 교정 결과를 표 형태(탭 구분)로 복사한다. 스프레드시트에 붙여 인식률을 비교할 때 쓴다.
+  Future<void> _copyComparison() async {
+    final b = StringBuffer('줄\t인식(ML Kit)\t교정 후\n');
+    for (final r in _note.sortedRows) {
+      final l = _note.lines[r]!;
+      if (l.text.trim().isEmpty) continue;
+      b.writeln('${r + 1}\t${l.raw ?? l.text}\t${l.text}');
+    }
+    await Clipboard.setData(ClipboardData(text: b.toString()));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('비교표를 복사했습니다. 스프레드시트에 붙여 넣으세요.'), duration: Duration(seconds: 2)),
+    );
+  }
+
+  /// LLM으로 노트 전체를 제목·소제목·항목으로 정리한다.
+  Future<void> _tidy() async {
+    if (_tidying) return;
+    if (!_settings.llmReady) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('설정에서 AI(LLM)를 켜면 문서 정리를 쓸 수 있습니다.')),
+      );
+      return;
+    }
+    setState(() => _tidying = true);
+    LlmDoc? doc;
+    try {
+      await _convertAll(); // 아직 변환하지 않은 줄부터 변환한다
+      if (!mounted) return;
+      doc = await _llm.tidy(
+        apiKey: _settings.effectiveLlmKey,
+        model: _settings.llmModel,
+        // 글만이 아니라 필기에서 읽은 형식(들여쓰기, 목록, 제목, 강조)을 같이 넘긴다
+        text: structuredTextOf(_note),
+        subjects: _subjects,
+      );
+    } catch (e) {
+      debugPrint('문서 정리 실패: $e');
+    }
+    if (!mounted) return;
+    setState(() => _tidying = false);
+    final tidy = doc;
+    if (tidy == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('정리하지 못했습니다: ${_llm.lastError ?? '알 수 없는 오류'}')),
+      );
+      return;
+    }
+    setState(() {
+      _note.doc = tidy.body;
+      _note.summary = tidy.summary;
+      if (_note.title.trim().isEmpty && tidy.title.isNotEmpty) _note.title = tidy.title;
+      _docTab = 1;
+    });
+    _scheduleAutosave();
+  }
+
+  // ------------------------------------------------------------ 화면
+  @override
+  Widget build(BuildContext context) {
+    return PopScope<Object?>(
+      canPop: false,
+      onPopInvokedWithResult: (bool didPop, Object? result) {
+        if (didPop) return;
+        if (!_loaded) {
+          Navigator.of(context).pop(); // 아직 열리는 중이면 그냥 닫는다
+          return;
+        }
+        _saveAndClose(); // 뒤로 가기도 저장으로 처리한다
+      },
+      child: Scaffold(
+        backgroundColor: kCard,
+        appBar: AppBar(
+          backgroundColor: kCard,
+          titleSpacing: 0,
+          title: InkWell(
+            onTap: _loaded && !_closing ? _renameNote : null,
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: 8),
+              child: Text(
+                _note.title.isEmpty ? '새 노트' : _note.title,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: _note.title.isEmpty ? kMuted : kText,
+                ),
+              ),
+            ),
+          ),
+          actions: [
+            IconButton(
+              tooltip: _note.favorite ? '즐겨찾기 해제' : '즐겨찾기',
+              icon: Icon(_note.favorite ? Icons.star : Icons.star_border, color: _note.favorite ? kStar : null),
+              onPressed: _loaded && !_closing
+                  ? () {
+                      setState(() => _note.favorite = !_note.favorite);
+                      _scheduleAutosave();
+                    }
+                  : null,
+            ),
+            IconButton(
+              tooltip: _docView ? '필기로 돌아가기' : '문서로 보기',
+              icon: Icon(_docView ? Icons.draw_outlined : Icons.article_outlined),
+              onPressed: _loaded && !_closing ? _toggleView : null,
+            ),
+            Padding(
+              padding: EdgeInsets.only(right: 8),
+              child: FilledButton.tonal(
+                onPressed: _loaded && !_closing ? _saveAndClose : null,
+                child: Text('저장'),
+              ),
+            ),
+          ],
+        ),
+        body: _buildBody(),
+      ),
+    );
+  }
+
+  Widget _buildBody() {
+    if (!_loaded) return Center(child: CircularProgressIndicator());
+    if (_closing) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(height: 16),
+            Text('필기를 텍스트로 바꾸고 일정을 찾는 중…'),
+            if (_settings.llmReady) ...[
+              SizedBox(height: 4),
+              Text('AI 교정까지 몇 초 걸릴 수 있습니다', style: TextStyle(color: kMuted, fontSize: 12)),
+            ],
+          ],
+        ),
+      );
+    }
+    return Column(
+      children: [
+        if (!_modelReady) _buildModelBanner(),
+        if (!_docView) _buildToolbar(),
+        Expanded(child: _docView ? _buildDocView() : _buildCanvasArea()),
+        if (!_docView) _buildLiveStrip(),
+      ],
+    );
+  }
+
+  Widget _buildModelBanner() {
+    return Container(
+      width: double.infinity,
+      color: kOrangeSoft,
+      padding: EdgeInsets.fromLTRB(16, 8, 8, 8),
+      child: Row(
+        children: [
+          Icon(Icons.download_for_offline_outlined, color: kOrangeDark),
+          SizedBox(width: 10),
+          Expanded(child: Text('한국어 손글씨 모델이 아직 없습니다. 받기 전까지는 텍스트 변환이 되지 않습니다.')),
+          if (_downloading)
+            Padding(
+              padding: EdgeInsets.all(12),
+              child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+            )
+          else
+            TextButton(onPressed: _downloadModel, child: Text('받기')),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildToolbar() {
+    final subject = _subjectOf(_note.subjectId);
+    return Container(
+      height: 52,
+      padding: EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: kCard,
+        border: Border(bottom: BorderSide(color: kRule)),
+      ),
+      child: Row(
+        children: [
+          ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: 120),
+            child: ActionChip(
+              avatar: CircleAvatar(backgroundColor: subject == null ? kNoSubject : Color(subject.color), radius: 7),
+              label: Text(subject?.name ?? '과목', overflow: TextOverflow.ellipsis),
+              onPressed: _chooseSubject,
+            ),
+          ),
+          // 좁은 화면에서도 넘치지 않도록 도구들은 가로로 밀 수 있게 한다
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              reverse: true,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // 지금 펜 색. 누르면 펜 색과 형광펜 색을 고르는 창이 뜬다
+                  Tooltip(
+                    message: '펜 색 · 형광펜 색 고르기',
+                    child: InkWell(
+                      customBorder: CircleBorder(),
+                      onTap: _choosePen,
+                      child: Container(
+                        margin: EdgeInsets.symmetric(horizontal: 6),
+                        width: 30,
+                        height: 30,
+                        decoration: BoxDecoration(
+                          color: Color(_penColor),
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: (!_eraser && !_highlighter && !_typing) ? Color(0xFFFFB300) : kCard,
+                            width: 3,
+                          ),
+                        ),
+                        child: Icon(Icons.arrow_drop_down, color: Colors.white, size: 18),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: _highlighter ? '형광펜 끄기 (펜으로 돌아가기)' : '형광펜',
+                    visualDensity: VisualDensity.compact,
+                    isSelected: _highlighter && !_eraser,
+                    icon: Icon(Icons.border_color_outlined),
+                    selectedIcon: Icon(Icons.border_color, color: Color(_highlighterColor | 0xFF000000)),
+                    onPressed: () => _highlighter && !_eraser ? _usePen(_penColor) : _useHighlighter(),
+                  ),
+                  IconButton(
+                    tooltip: '펜 굵기',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(Icons.line_weight),
+                    onPressed: _cyclePenWidth,
+                  ),
+                  IconButton(
+                    tooltip: _typing ? '키보드 입력 끄기 (펜으로 돌아가기)' : '키보드로 쓰기',
+                    visualDensity: VisualDensity.compact,
+                    isSelected: _typing,
+                    icon: Icon(Icons.keyboard_alt_outlined),
+                    selectedIcon: Icon(Icons.keyboard_alt, color: kPrimaryFg),
+                    onPressed: _toggleTyping,
+                  ),
+                  IconButton(
+                    tooltip: '지우개',
+                    visualDensity: VisualDensity.compact,
+                    isSelected: _eraser,
+                    icon: Icon(Icons.auto_fix_normal_outlined),
+                    selectedIcon: Icon(Icons.auto_fix_high),
+                    onPressed: () {
+                      if (_typing) _toggleTyping();
+                      setState(() => _eraser = !_eraser);
+                    },
+                  ),
+                  IconButton(
+                    tooltip: '실행 취소',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(Icons.undo),
+                    onPressed: _undoStack.isEmpty ? null : _undo,
+                  ),
+                  IconButton(
+                    tooltip: '다시 실행',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(Icons.redo),
+                    onPressed: _redoStack.isEmpty ? null : _redo,
+                  ),
+                  IconButton(
+                    tooltip: _settings.penOnly ? '펜 전용 (손가락은 스크롤)' : '손가락으로 쓰기 (두 손가락으로 스크롤)',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(_settings.penOnly ? Icons.edit : Icons.touch_app_outlined),
+                    onPressed: () => setState(() => _settings.penOnly = !_settings.penOnly),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCanvasArea() {
+    final chip = _chip;
+    final rowCount = _rowCount;
+    return Row(
+      children: [
+        Expanded(
+          child: LayoutBuilder(
+            builder: (BuildContext ctx, BoxConstraints c) {
+              _canvasWidth = c.maxWidth;
+              return Stack(
+                children: [
+                  Positioned.fill(
+                    child: SingleChildScrollView(
+                      controller: _scroll,
+                      physics: NeverScrollableScrollPhysics(),
+                      child: SizedBox(
+                        width: c.maxWidth,
+                        height: rowCount * _note.rowHeight,
+                        child: Stack(
+                          children: [
+                            Positioned.fill(
+                              child: InkCanvas(
+                          strokes: _note.strokes,
+                          revision: _revision,
+                          rowHeight: _note.rowHeight,
+                          rowCount: rowCount,
+                          activeTop: _bandOf(_activeRow)?.$1,
+                          activeBottom: _bandOf(_activeRow)?.$2,
+                          penColor: _highlighter ? _highlighterColor : _penColor,
+                          penWidth: _highlighter ? _highlighterWidth : _penWidth,
+                          eraser: _eraser,
+                          eraserRadius: _eraserRadius,
+                          penOnly: _settings.penOnly,
+                          onStrokeEnd: _onStrokeEnd,
+                          onErase: _onErase,
+                          onScrollBy: _scrollBy,
+                          onStylusSeen: _onStylusSeen,
+                              ),
+                            ),
+                            ..._buildTypedLayer(c.maxWidth),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (_typing && !_typeOpen)
+                    Positioned(
+                      top: 10,
+                      left: 0,
+                      right: 0,
+                      child: IgnorePointer(
+                        child: Center(
+                          child: Container(
+                            padding: EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                            decoration: BoxDecoration(color: kNavy, borderRadius: BorderRadius.circular(20)),
+                            child: Text(
+                              '글을 쓸 자리를 누르세요 · 쓴 글을 누르면 고칩니다',
+                              style: TextStyle(color: Colors.white, fontSize: 13),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (_note.strokes.isEmpty && _note.lines.isEmpty && !_typing)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: Center(
+                          child: Text(
+                            '여기에 손으로 써 보세요\n예) 담주 수 데구 과제',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: kFaint, fontSize: 16, height: 1.6),
+                          ),
+                        ),
+                      ),
+                    ),
+                  Positioned(
+                    left: 12,
+                    right: 12,
+                    bottom: 10,
+                    child: AnimatedSwitcher(
+                      duration: Duration(milliseconds: 220),
+                      transitionBuilder: (Widget child, Animation<double> animation) => SlideTransition(
+                        position: Tween<Offset>(begin: Offset(0, 0.6), end: Offset.zero).animate(animation),
+                        child: FadeTransition(opacity: animation, child: child),
+                      ),
+                      child: chip == null ? SizedBox.shrink() : _buildChip(chip),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+        _buildScrollStrip(),
+      ],
+    );
+  }
+
+  /// 키보드로 쓴 글을 캔버스 위에 놓는다. 키보드 도구가 켜져 있을 때만 누를 수 있다
+  /// (꺼져 있을 때는 펜이 그 위로 그대로 지나가야 하므로 입력을 받지 않는다).
+  List<Widget> _buildTypedLayer(double width) {
+    final rowH = _note.rowHeight;
+    // 한 줄의 높이를 밑줄 간격과 똑같이 맞춘다(입력 칸에서도, 넣은 뒤에도 같은 자리에 보이게)
+    final lineHeight = rowH / _typeFontSize;
+    final style = TextStyle(fontSize: _typeFontSize, height: lineHeight, color: kInk);
+    final strut = StrutStyle(fontSize: _typeFontSize, height: lineHeight, forceStrutHeight: true);
+    double leftOf(double x) => x > width - 60 ? width - 60 : x; // 화면이 좁아졌어도 밖으로 나가지 않게
+    return <Widget>[
+      if (_typing)
+        Positioned.fill(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: (TapUpDetails d) => _typeAt(d.localPosition),
+            onVerticalDragUpdate: (DragUpdateDetails d) => _scrollBy(-d.delta.dy),
+          ),
+        ),
+      for (final e in _note.lines.entries)
+        if (e.value.typed && !(_typeOpen && _typeRows.contains(e.key)))
+          Positioned(
+            left: leftOf(e.value.x!),
+            top: e.value.y!,
+            height: rowH,
+            child: IgnorePointer(
+              ignoring: !_typing,
+              child: GestureDetector(
+                onTap: () => _editTyped(e.key),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: width - leftOf(e.value.x!) - 8),
+                  child: Text(
+                    e.value.text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: style,
+                    strutStyle: strut,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      if (_typeOpen)
+        Positioned(
+          left: leftOf(_typeX) - 6,
+          top: _typeY,
+          width: width - leftOf(_typeX) - 2,
+          child: Container(
+            padding: EdgeInsets.symmetric(horizontal: 6),
+            decoration: BoxDecoration(
+              color: Color(0xCCEAF1FB), // 살짝 비쳐서 밑줄이 보인다
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: kNavy, width: 1.2),
+            ),
+            child: TextField(
+              controller: _typeController,
+              focusNode: _typeFocus,
+              style: style,
+              strutStyle: strut,
+              // 여러 줄 입력: 엔터는 칸 안에서 줄만 바꾼다. 다른 곳을 누르거나 키보드 도구를 끄면 노트에 들어간다.
+              maxLines: null,
+              keyboardType: TextInputType.multiline,
+              textInputAction: TextInputAction.newline,
+              decoration: InputDecoration(
+                isCollapsed: true,
+                border: InputBorder.none,
+                hintText: '입력 · 엔터로 줄바꿈',
+              ),
+            ),
+          ),
+        ),
+    ];
+  }
+
+  Widget _buildChip(_ChipInfo info) {
+    final r = info.result;
+    final e = info.event;
+    final d = e?.date ?? r.date ?? r.today;
+    final hasTime = e?.hasTime ?? r.hasTime;
+    final when = hasTime ? '${fmtMd(d)} ${fmtTime(d)}' : fmtMd(d);
+    final what = e?.title ?? (r.title.isEmpty ? '일정' : r.title);
+    String? detail;
+    if (r.dateExpr.isNotEmpty) {
+      detail = '"${r.dateExpr}"';
+    } else if (r.fromLlm) {
+      detail = 'AI가 찾음';
+    }
+    return ScheduleChip(
+      key: ValueKey<String>('${info.kind.name}-${info.row}-${r.signature}'),
+      kind: info.kind,
+      title: '$when $what',
+      detail: detail,
+      actionLabel: info.kind == ScheduleChipKind.ask
+          ? '일정 추가'
+          : (info.kind == ScheduleChipKind.registered ? '취소' : '삭제'),
+      onAction: _onChipAction,
+      onDismiss: _dismissChip,
+    );
+  }
+
+  /// 오른쪽 스크롤 띠: 손가락 하나로 필기할 때도 캔버스를 넘길 수 있게 따로 둔다.
+  Widget _buildScrollStrip() {
+    return Container(
+      width: 36,
+      color: kSubtleBg,
+      child: Column(
+        children: [
+          IconButton(
+            tooltip: '위로',
+            padding: EdgeInsets.zero,
+            icon: Icon(Icons.keyboard_arrow_up),
+            onPressed: () => _scrollBy(-3 * _note.rowHeight),
+          ),
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onVerticalDragUpdate: (DragUpdateDetails d) => _scrollBy(-d.delta.dy * 2),
+              child: Center(child: Icon(Icons.drag_indicator, color: kMuted)),
+            ),
+          ),
+          IconButton(
+            tooltip: '아래로',
+            padding: EdgeInsets.zero,
+            icon: Icon(Icons.keyboard_arrow_down),
+            onPressed: () => _scrollBy(3 * _note.rowHeight),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 지금 쓰는 줄이 어떤 텍스트로 읽혔는지 보여 주는 띠. 누르면 그 줄을 고친다.
+  Widget _buildLiveStrip() {
+    final row = _activeRow;
+    final line = row == null ? null : _note.lines[row];
+    final text = line?.text ?? '';
+    final llmError = _llmError;
+    String label;
+    if (text.isNotEmpty && row != null) {
+      label = text;
+    } else if (_recognizing > 0) {
+      label = '읽는 중…';
+    } else {
+      label = '쓰고 잠시 멈추면 여기에 텍스트가 나타납니다';
+    }
+    return SafeArea(
+      top: false,
+      child: InkWell(
+        onTap: (row != null && text.isNotEmpty) ? () => _editLine(row) : null,
+        child: Container(
+          width: double.infinity,
+          padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          decoration: BoxDecoration(
+            color: kCard,
+            border: Border(top: BorderSide(color: kRule)),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.text_fields, size: 18, color: kMuted),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 15,
+                    color: text.isEmpty ? kMuted : kText,
+                    fontWeight: text.isEmpty ? FontWeight.w400 : FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (line != null && line.corrected)
+                Padding(
+                  padding: EdgeInsets.only(left: 8),
+                  child: Tooltip(message: 'AI가 교정한 줄', child: Icon(Icons.auto_fix_high, size: 16, color: kPrimaryFg)),
+                ),
+              if (llmError != null && _llmActive == 0)
+                Padding(
+                  padding: EdgeInsets.only(left: 8),
+                  child: Tooltip(
+                    message: 'AI 교정 실패: $llmError',
+                    child: Icon(Icons.cloud_off, size: 16, color: kMuted),
+                  ),
+                ),
+              if (_recognizing > 0 || _llmActive > 0)
+                Padding(
+                  padding: EdgeInsets.only(left: 8),
+                  child: SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------ 문서 보기
+  Widget _buildDocView() {
+    // 필기의 형식을 읽어 위에서 아래 순서로 놓는다
+    final structure = buildStructure(_note);
+    final rows = <int>[for (final l in structure) l.row];
+    final hasDoc = _note.doc.trim().isNotEmpty;
+    final showTidy = hasDoc && _docTab == 1;
+    final subject = _subjectOf(_note.subjectId);
+    final anyCorrected = rows.any((int r) => _note.lines[r]!.corrected);
+    final busy = _recognizing > 0 || _llmActive > 0;
+
+    return Container(
+      color: kBackground,
+      child: ListView(
+        padding: EdgeInsets.fromLTRB(12, 12, 12, 32),
+        children: [
+          // 동작 버튼들
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (hasDoc)
+                SegmentedButton<int>(
+                  showSelectedIcon: false,
+                  style: ButtonStyle(visualDensity: VisualDensity.compact),
+                  segments: [
+                    ButtonSegment<int>(value: 0, label: Text('변환 텍스트')),
+                    ButtonSegment<int>(value: 1, label: Text('정리본')),
+                  ],
+                  selected: <int>{_docTab},
+                  onSelectionChanged: (Set<int> v) => setState(() => _docTab = v.first),
+                ),
+              ActionChip(
+                avatar: _tidying
+                    ? SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                    : Icon(Icons.auto_awesome, size: 16),
+                label: Text(hasDoc ? '다시 정리' : 'AI로 정리'),
+                onPressed: _tidying || rows.isEmpty ? null : _tidy,
+              ),
+              ActionChip(
+                avatar: Icon(Icons.copy_outlined, size: 16),
+                label: Text('복사'),
+                onPressed: rows.isEmpty ? null : _copyText,
+              ),
+              if (!showTidy && anyCorrected)
+                FilterChip(
+                  label: Text('교정 전 보기'),
+                  selected: _showRaw,
+                  onSelected: (bool v) => setState(() => _showRaw = v),
+                ),
+              if (!showTidy)
+                PopupMenuButton<String>(
+                  tooltip: '더 보기',
+                  onSelected: (String v) {
+                    if (v == 'add') _addLine();
+                    if (v == 'compare') _copyComparison();
+                    if (v == 'share') shareNoteText(context, _note, subject: _subjectOf(_note.subjectId));
+                    if (v == 'pdf') exportNotePdf(context, _note, subject: _subjectOf(_note.subjectId));
+                  },
+                  itemBuilder: (BuildContext ctx) => [
+                    PopupMenuItem<String>(value: 'add', child: Text('줄 직접 입력')),
+                    PopupMenuItem<String>(value: 'share', child: Text('텍스트로 공유')),
+                    PopupMenuItem<String>(value: 'pdf', child: Text('PDF로 내보내기')),
+                    PopupMenuItem<String>(value: 'compare', child: Text('인식·교정 비교표 복사')),
+                  ],
+                  child: Padding(padding: EdgeInsets.all(6), child: Icon(Icons.more_horiz, color: kMuted)),
+                ),
+            ],
+          ),
+          SizedBox(height: 10),
+          Card(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(4, 12, 4, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // 문서 머리: 날짜와 과목
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(14, 0, 14, 8),
+                    child: Row(
+                      children: [
+                        Text(fmtFull(_note.createdAt), style: TextStyle(color: kMuted, fontSize: 12.5)),
+                        if (subject != null) ...[
+                          SizedBox(width: 8),
+                          CircleAvatar(backgroundColor: Color(subject.color), radius: 4),
+                          SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              subject.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(color: kMuted, fontSize: 12.5),
+                            ),
+                          ),
+                        ],
+                        Spacer(),
+                        if (busy) SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+                      ],
+                    ),
+                  ),
+                  Divider(height: 1),
+                  if (rows.isEmpty)
+                    Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Center(
+                        child: Text(
+                          '아직 변환된 텍스트가 없습니다.\n필기 화면에서 쓰고 잠시 멈추면 줄마다 텍스트로 바뀝니다.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: kMuted, height: 1.6),
+                        ),
+                      ),
+                    )
+                  else if (showTidy)
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(14, 12, 14, 4),
+                      child: SelectionArea(child: _buildTidyBody(_note.doc)),
+                    )
+                  else
+                    for (var i = 0; i < structure.length; i++) _buildDocLine(structure[i], i + 1),
+                ],
+              ),
+            ),
+          ),
+          if (!showTidy && _dirtyRows.isNotEmpty)
+            Padding(
+              padding: EdgeInsets.fromLTRB(8, 10, 8, 0),
+              child: Text('변환 중인 줄이 있습니다. 잠시 뒤 나타납니다.', style: TextStyle(color: kMuted, fontSize: 12)),
+            ),
+          if (showTidy)
+            Padding(
+              padding: EdgeInsets.fromLTRB(8, 10, 8, 0),
+              child: Text(
+                '정리본은 AI가 변환 텍스트를 다시 배열한 것입니다. 원래 내용은 "변환 텍스트"에서 확인하세요.',
+                style: TextStyle(color: kMuted, fontSize: 12),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// 문서 화면의 한 줄. 필기에서 읽은 형식대로 보인다: 제목은 크게, 하위 항목은 들여서,
+  /// 목록은 글머리와 함께, 형광펜을 칠한 줄은 바탕색으로, 문단이 바뀌면 위를 띄운다.
+  Widget _buildDocLine(DocLine doc, int number) {
+    final row = doc.row;
+    final line = _note.lines[row]!;
+    final event = _rowEvent[row];
+    final heading = doc.kind == DocKind.heading;
+    final prefix = doc.kind == DocKind.bullet
+        ? '•  '
+        : (doc.kind == DocKind.numbered ? '${doc.marker} ' : (doc.indent > 0 ? '◦  ' : ''));
+    final textStyle = heading
+        ? TextStyle(fontSize: 19, height: 1.35, fontWeight: FontWeight.w800)
+        : TextStyle(fontSize: 16, height: 1.4);
+    Widget body = Text('$prefix${doc.text}', style: textStyle);
+    if (doc.emphasized) {
+      body = Container(
+        padding: EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+        decoration: BoxDecoration(color: Color(0x66FFE100), borderRadius: BorderRadius.circular(4)),
+        child: body,
+      );
+    }
+    return InkWell(
+      onTap: () => _editLine(row),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(14.0 + doc.indent * 18, doc.gapBefore ? 20 : 9, 8, 9),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: 26,
+              child: Padding(
+                padding: EdgeInsets.only(top: 3),
+                child: Text('$number', style: TextStyle(color: kFaint, fontSize: 12)),
+              ),
+            ),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  body,
+                  if (_showRaw && line.corrected)
+                    Padding(
+                      padding: EdgeInsets.only(top: 2),
+                      child: Text('교정 전: ${line.raw}', style: TextStyle(color: kMuted, fontSize: 12.5)),
+                    ),
+                  if (event != null)
+                    Padding(
+                      padding: EdgeInsets.only(top: 6),
+                      child: ActionChip(
+                        visualDensity: VisualDensity.compact,
+                        avatar: Icon(
+                          event.calendarEventId != null ? Icons.event_available : Icons.event_note,
+                          size: 15,
+                          color: kGreenDark,
+                        ),
+                        label: Text(
+                          '${event.hasTime ? '${fmtMd(event.date)} ${fmtTime(event.date)}' : fmtMd(event.date)} ${event.title}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12.5),
+                        ),
+                        onPressed: () => _editRowEvent(row),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            if (line.typed)
+              Padding(
+                padding: EdgeInsets.only(left: 6, top: 3),
+                child: Tooltip(message: '키보드로 쓴 줄', child: Icon(Icons.keyboard_alt_outlined, size: 15, color: kMuted)),
+              )
+            else if (line.manual)
+              Padding(
+                padding: EdgeInsets.only(left: 6, top: 3),
+                child: Tooltip(message: '직접 고친 줄', child: Icon(Icons.edit_note, size: 16, color: kMuted)),
+              )
+            else if (line.corrected)
+              Padding(
+                padding: EdgeInsets.only(left: 6, top: 3),
+                child: Tooltip(message: 'AI가 교정한 줄', child: Icon(Icons.auto_fix_high, size: 15, color: kPrimaryFg)),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 정리본("# 제목", "## 소제목", "- 항목")을 화면에 그린다.
+  /// "**강조**"가 든 글을 굵은 글씨로 바꾼다.
+  InlineSpan _rich(String text) {
+    final parts = text.split('**');
+    if (parts.length < 3) return TextSpan(text: text);
+    return TextSpan(
+      children: [
+        for (var i = 0; i < parts.length; i++)
+          TextSpan(
+            text: parts[i],
+            // 홀수 번째 조각이 ** 사이의 글이다
+            style: i.isOdd ? TextStyle(fontWeight: FontWeight.w800, backgroundColor: Color(0x55FFE100)) : null,
+          ),
+      ],
+    );
+  }
+
+  Widget _buildTidyBody(String doc) {
+    final children = <Widget>[];
+    final body = TextStyle(fontSize: 15, height: 1.45);
+    for (final raw in doc.split('\n')) {
+      final l = raw.trimRight();
+      final t = l.trimLeft();
+      final indent = l.length - t.length; // 줄 앞 빈칸 수(2칸이 한 단계)
+      if (t.isEmpty) {
+        children.add(SizedBox(height: 6));
+      } else if (l.startsWith('# ')) {
+        children.add(Padding(
+          padding: EdgeInsets.only(bottom: 6),
+          child: Text.rich(_rich(l.substring(2).trim()), style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+        ));
+      } else if (l.startsWith('## ')) {
+        children.add(Padding(
+          padding: EdgeInsets.only(top: 10, bottom: 4),
+          child: Text.rich(
+            _rich(l.substring(3).trim()),
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: kPrimaryFg),
+          ),
+        ));
+      } else if (t.startsWith('- ')) {
+        children.add(Padding(
+          padding: EdgeInsets.only(left: 4.0 + indent * 8, top: 2, bottom: 2),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(indent > 0 ? '◦  ' : '•  ', style: body),
+              Expanded(child: Text.rich(_rich(t.substring(2)), style: body)),
+            ],
+          ),
+        ));
+      } else {
+        children.add(Padding(
+          padding: EdgeInsets.only(left: indent * 8.0, top: 2, bottom: 2),
+          child: Text.rich(_rich(t), style: body),
+        ));
+      }
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: children);
+  }
+}

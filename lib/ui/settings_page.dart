@@ -1,0 +1,643 @@
+// 설정: 일정 찾기·줄 간격·캘린더, AI(LLM), 학기 주차, 인식 모델, 과목과 약어 사전, 통계
+import 'package:flutter/material.dart';
+
+import '../db/app_database.dart';
+import '../models/models.dart';
+import '../recognition/ink_recognizer.dart';
+import '../services/app_settings.dart';
+import '../services/calendar_service.dart';
+import '../services/llm_service.dart';
+import '../services/schedule_service.dart';
+import '../util/dates.dart';
+import 'intro_page.dart';
+import 'theme.dart';
+import 'timetable_page.dart';
+
+class SettingsPage extends StatefulWidget {
+  const SettingsPage({super.key});
+
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  final AppDatabase _db = AppDatabase.instance;
+  AppSettings _settings = AppSettings();
+  List<Subject> _subjects = <Subject>[];
+  DateTime? _semesterStart;
+  bool _modelReady = false;
+  bool _downloading = false;
+  int _shown = 0;
+  int _accepted = 0;
+  int _pendingCount = 0; // 확인이 필요한 일정 수
+  bool _loading = true;
+  bool _llmTesting = false;
+  String? _llmTestResult;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final settings = await AppSettings.load();
+    final subjects = await _db.subjects();
+    final semester = await _db.getSemester();
+    final ready = await InkRecognizerService.instance.isModelReady();
+    final stats = await _db.suggestionStats();
+    final pending = await ScheduleService().pendingAll();
+    if (!mounted) return;
+    setState(() {
+      _settings = settings;
+      _subjects = subjects;
+      _semesterStart = semester?.startDate;
+      _modelReady = ready;
+      _shown = stats.$1;
+      _accepted = stats.$2;
+      _pendingCount = pending.length;
+      _loading = false;
+    });
+  }
+
+  Future<void> _saveSettings() async {
+    await _settings.save();
+  }
+
+  // ------------------------------------------------------------ LLM 교정
+  Future<String?> _askString({
+    required String title,
+    required String initial,
+    String? hint,
+    String? help,
+    bool obscure = false,
+  }) async {
+    final controller = TextEditingController(text: initial);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: Text(title),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (help != null)
+              Padding(
+                padding: EdgeInsets.only(bottom: 8),
+                child: Text(help, style: TextStyle(color: kMuted, fontSize: 13, height: 1.4)),
+              ),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              obscureText: obscure,
+              autocorrect: false,
+              enableSuggestions: false,
+              decoration: InputDecoration(hintText: hint),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: Text('취소')),
+          FilledButton(onPressed: () => Navigator.of(ctx).pop(controller.text), child: Text('확인')),
+        ],
+      ),
+    );
+    return result;
+  }
+
+  Future<void> _editApiKey() async {
+    final v = await _askString(
+      title: 'Gemini API 키',
+      initial: _settings.llmApiKey,
+      hint: '여기에 붙여넣기',
+      help: 'Google AI Studio에서 발급한 키를 넣습니다. 키는 이 기기에만 저장되며, 소스 코드나 깃허브에 올리지 마세요.'
+          '${_settings.hasBuiltInKey ? '\n비워 두면 앱에 포함된 키를 씁니다.' : ''}',
+      obscure: true,
+    );
+    if (v == null || !mounted) return;
+    if (v.trim().isNotEmpty && !LlmService.looksLikeKey(v)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('API 키 형식이 아닙니다. 영문과 숫자로 된 키만 넣을 수 있습니다. 저장하지 않았습니다.')),
+      );
+      return;
+    }
+    setState(() {
+      _settings.llmApiKey = v.trim();
+      if (_settings.effectiveLlmKey.isEmpty) _settings.llmEnabled = false;
+      _llmTestResult = null;
+    });
+    await _saveSettings();
+  }
+
+  Future<void> _editName() async {
+    final v = await _askString(
+      title: '이름',
+      initial: _settings.userName,
+      hint: '예) 성준',
+      help: '홈 화면 인사말에 씁니다. 비워 두면 이름 없이 인사합니다. 이 기기에만 저장됩니다.',
+    );
+    if (v == null || !mounted) return;
+    setState(() => _settings.userName = v.trim());
+    await _saveSettings();
+  }
+
+  /// 화면 모드: 자동(기기 설정에 맞춤) / 라이트 / 다크
+  Future<void> _chooseTheme() async {
+    final picked = await showModalBottomSheet<ThemeMode>(
+      context: context,
+      showDragHandle: true,
+      builder: (BuildContext ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final mode in <ThemeMode>[ThemeMode.system, ThemeMode.light, ThemeMode.dark])
+              ListTile(
+                leading: Icon(
+                  mode == ThemeMode.system
+                      ? Icons.brightness_auto_outlined
+                      : (mode == ThemeMode.light ? Icons.light_mode_outlined : Icons.dark_mode_outlined),
+                ),
+                title: Text(themeModeLabel(mode)),
+                trailing: appThemeMode.value == mode ? Icon(Icons.check, color: kPrimaryFg) : null,
+                onTap: () => Navigator.of(ctx).pop(mode),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    appThemeMode.value = picked;
+    await _db.setSetting('theme_mode', themeModeName(picked));
+    if (mounted) setState(() {});
+  }
+
+  void _showTutorial() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext routeContext) => TutorialPage(
+          doneLabel: '닫기',
+          onDone: () => Navigator.of(routeContext).pop(),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _editModel() async {
+    final v = await _askString(
+      title: '교정 모델',
+      initial: _settings.llmModel,
+      hint: LlmService.defaultModel,
+      help: 'Gemini API의 모델 이름입니다. 비워 두면 ${LlmService.defaultModel} 을 씁니다. 모델이 없어지면 다른 모델로 자동으로 바꿔 시도합니다.',
+    );
+    if (v == null || !mounted) return;
+    setState(() {
+      _settings.llmModel = v.trim().isEmpty ? LlmService.defaultModel : v.trim();
+      _llmTestResult = null;
+    });
+    await _saveSettings();
+  }
+
+  Future<void> _toggleLlm(bool on) async {
+    if (on && _settings.effectiveLlmKey.isEmpty) {
+      await _editApiKey(); // 키가 없으면 먼저 입력받는다
+      if (!mounted || _settings.effectiveLlmKey.isEmpty) return;
+    }
+    setState(() => _settings.llmEnabled = on);
+    await _saveSettings();
+  }
+
+  /// 예시 후보를 보내 교정이 실제로 되는지 확인한다.
+  Future<void> _testLlm() async {
+    if (_settings.effectiveLlmKey.isEmpty) {
+      setState(() => _llmTestResult = 'API 키를 먼저 입력해 주세요');
+      return;
+    }
+    setState(() {
+      _llmTesting = true;
+      _llmTestResult = null;
+    });
+    const sample = <String>['당주 수 데구 과재', '당주 수 대구 과재', '담추 수 데구 과재'];
+    final results = await LlmService.instance.analyzeLines(
+      apiKey: _settings.effectiveLlmKey,
+      model: _settings.llmModel,
+      lines: <LlmLine>[LlmLine(0, sample)],
+      contextLines: <String>['데이터구조 3장 스택'],
+      subjects: _subjects,
+      semesterStart: _semesterStart,
+    );
+    if (!mounted) return;
+    setState(() {
+      _llmTesting = false;
+      final r = results[0];
+      final text = r?.text;
+      final sch = r?.schedule;
+      if (text != null) {
+        final when = sch == null ? '' : ' · 일정 ${fmtMd(sch.date)} ${sch.type.label}';
+        _llmTestResult = '연결됨. "${sample.first}" → "$text"$when';
+      } else {
+        _llmTestResult = '실패: ${LlmService.instance.lastError ?? '결과를 받지 못했습니다'}';
+      }
+    });
+  }
+
+  Future<void> _setWeek(int week) async {
+    if (week < 1 || week > 30) return;
+    final start = ScheduleService.semesterStartForWeek(week, DateTime.now());
+    await _db.setSemester(start);
+    ScheduleService().invalidate();
+    if (!mounted) return;
+    setState(() => _semesterStart = start);
+  }
+
+  Future<void> _downloadModel() async {
+    setState(() => _downloading = true);
+    final ok = await InkRecognizerService.instance.downloadModel();
+    if (!mounted) return;
+    setState(() {
+      _downloading = false;
+      _modelReady = ok;
+    });
+    if (!ok) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('모델을 받지 못했습니다: ${InkRecognizerService.instance.lastError ?? '네트워크를 확인해 주세요'}'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _toggleCalendar(bool on) async {
+    if (on) {
+      final granted = await CalendarService.instance.requestPermission();
+      if (!mounted) return;
+      if (!granted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('캘린더 권한이 없어 앱 안 플래너에만 저장합니다.')),
+        );
+        on = false;
+      }
+    }
+    setState(() => _settings.calendarSync = on);
+    await _saveSettings();
+    if (on) {
+      // 그동안 앱 안에만 저장된 일정을 캘린더에 올린다
+      final n = await ScheduleService().syncUnsynced(settings: _settings);
+      if (!mounted || n == 0) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('일정 $n개를 캘린더에 올렸습니다.')));
+    }
+  }
+
+  Future<void> _editSubject(Subject? existing) async {
+    final nameController = TextEditingController(text: existing?.name ?? '');
+    final aliasController = TextEditingController(text: existing?.aliases.join(', ') ?? '');
+    var color = existing?.color ?? kSubjectPalette[_subjects.length % kSubjectPalette.length];
+
+    final action = await showDialog<String>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return StatefulBuilder(
+          builder: (BuildContext ctx, StateSetter setDialogState) {
+            return AlertDialog(
+              title: Text(existing == null ? '과목 추가' : '과목 고치기'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    TextField(
+                      controller: nameController,
+                      autofocus: existing == null,
+                      decoration: InputDecoration(labelText: '과목명', hintText: '예: 데이터구조'),
+                    ),
+                    TextField(
+                      controller: aliasController,
+                      decoration: InputDecoration(labelText: '약어 (쉼표로 구분)', hintText: '예: 데구, 자료구조'),
+                    ),
+                    SizedBox(height: 16),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final c in kSubjectPalette)
+                          GestureDetector(
+                            onTap: () => setDialogState(() => color = c),
+                            child: Container(
+                              width: 30,
+                              height: 30,
+                              decoration: BoxDecoration(
+                                color: Color(c),
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: color == c ? kText : Colors.transparent,
+                                  width: 3,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                if (existing != null)
+                  TextButton(
+                    onPressed: () => Navigator.of(dialogContext).pop('delete'),
+                    child: Text('삭제', style: TextStyle(color: Color(0xFFC0392B))),
+                  ),
+                TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: Text('취소')),
+                FilledButton(onPressed: () => Navigator.of(dialogContext).pop('save'), child: Text('저장')),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    if (action == 'delete' && existing != null) {
+      final id = existing.id;
+      if (id != null) await _db.deleteSubject(id);
+    } else if (action == 'save') {
+      final name = nameController.text.trim();
+      if (name.isEmpty) return;
+      final aliases = <String>[];
+      for (final a in aliasController.text.split(RegExp(r'[,\s]+'))) {
+        final t = a.trim();
+        if (t.isNotEmpty && t != name && !aliases.contains(t)) aliases.add(t);
+      }
+      final subject = existing ?? Subject(name: name);
+      subject.name = name;
+      subject.aliases = aliases;
+      subject.color = color;
+      await _db.upsertSubject(subject);
+    } else {
+      return;
+    }
+    ScheduleService().invalidate();
+    if (!mounted) return;
+    _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return Scaffold(
+        appBar: AppBar(title: Text('설정')),
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+    final start = _semesterStart;
+    final week = start == null ? 1 : ScheduleService.currentWeek(start, DateTime.now());
+    final rate = _shown == 0 ? '-' : '${(_accepted * 100 / _shown).round()}%';
+
+    return Scaffold(
+      appBar: AppBar(title: Text('설정')),
+      body: ListView(
+        padding: EdgeInsets.only(bottom: 32),
+        children: [
+          _sectionTitle('내 정보'),
+          ListTile(
+            leading: Icon(Icons.person_outline),
+            title: Text('이름'),
+            subtitle: Text(_settings.userName.isEmpty ? '입력하지 않음' : _settings.userName),
+            trailing: Icon(Icons.chevron_right),
+            onTap: _editName,
+          ),
+          ListTile(
+            leading: Icon(Icons.dark_mode_outlined),
+            title: Text('화면 모드'),
+            subtitle: Text(themeModeLabel(appThemeMode.value)),
+            trailing: Icon(Icons.chevron_right),
+            onTap: _chooseTheme,
+          ),
+          Divider(height: 32),
+          _sectionTitle('필기와 일정'),
+          SwitchListTile(
+            title: Text('필기 중 일정 찾기'),
+            subtitle: Text('끄면 저장할 때만 확인 카드가 뜹니다'),
+            value: _settings.suggestEnabled,
+            onChanged: (bool v) {
+              setState(() => _settings.suggestEnabled = v);
+              _saveSettings();
+            },
+          ),
+          SwitchListTile(
+            title: Text('찾은 일정을 바로 등록'),
+            subtitle: Text('켜면 묻지 않고 등록한 뒤 아래 칩에서 취소할 수 있습니다. AI만 찾은 일정은 항상 물어봅니다.'),
+            isThreeLine: true,
+            value: _settings.autoRegister,
+            onChanged: !_settings.suggestEnabled
+                ? null
+                : (bool v) {
+                    setState(() => _settings.autoRegister = v);
+                    _saveSettings();
+                  },
+          ),
+          Padding(
+            padding: EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('펜을 멈춘 뒤 읽기까지  ${(_settings.idleMs / 1000).toStringAsFixed(1)}초', style: TextStyle(fontSize: 16)),
+                Slider(
+                  value: _settings.idleMs.toDouble().clamp(800.0, 3000.0).toDouble(),
+                  min: 800,
+                  max: 3000,
+                  divisions: 22,
+                  onChanged: (double v) => setState(() => _settings.idleMs = v.round()),
+                  onChangeEnd: (double v) => _saveSettings(),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('줄 간격', style: TextStyle(fontSize: 16)),
+                SizedBox(height: 2),
+                Text('새 노트부터 적용됩니다. 글씨가 줄을 넘으면 넓게 하세요.', style: TextStyle(color: kMuted, fontSize: 13)),
+                SizedBox(height: 8),
+                SegmentedButton<double>(
+                  showSelectedIcon: false,
+                  segments: [
+                    ButtonSegment<double>(value: 52, label: Text('좁게')),
+                    ButtonSegment<double>(value: 64, label: Text('보통')),
+                    ButtonSegment<double>(value: 84, label: Text('넓게')),
+                  ],
+                  selected: <double>{_nearestRowHeight(_settings.rowHeight)},
+                  onSelectionChanged: (Set<double> s) {
+                    setState(() => _settings.rowHeight = s.first);
+                    _saveSettings();
+                  },
+                ),
+              ],
+            ),
+          ),
+          SwitchListTile(
+            title: Text('기기 캘린더에도 등록'),
+            subtitle: Text('하루 전과 1시간 전에 캘린더 알림이 옵니다'),
+            value: _settings.calendarSync,
+            onChanged: _toggleCalendar,
+          ),
+          SwitchListTile(
+            title: Text('시험·퀴즈 복습 일정 자동 생성'),
+            subtitle: Text('등록하면 D-7, D-3, D-1에 복습 일정을 함께 만듭니다'),
+            value: _settings.autoReview,
+            onChanged: (bool v) {
+              setState(() => _settings.autoReview = v);
+              _saveSettings();
+            },
+          ),
+          Divider(height: 32),
+          _sectionTitle('AI (LLM)'),
+          SwitchListTile(
+            title: Text('AI 교정·일정 찾기·문서 정리'),
+            subtitle: Text('인식한 텍스트와 과목 목록이 Google 서버로 전송됩니다. 필기 획과 이미지는 보내지 않습니다. 인터넷이 없으면 인식 결과만 씁니다.'),
+            isThreeLine: true,
+            value: _settings.llmEnabled,
+            onChanged: _toggleLlm,
+          ),
+          ListTile(
+            leading: Icon(Icons.key_outlined),
+            title: Text('Gemini API 키'),
+            subtitle: Text(
+              _settings.llmApiKey.trim().isNotEmpty
+                  ? '직접 넣은 키 사용 중'
+                  : (_settings.hasBuiltInKey ? '앱에 포함된 키 사용 중' : '입력 필요'),
+            ),
+            trailing: Icon(Icons.edit_outlined, size: 18),
+            onTap: _editApiKey,
+          ),
+          ListTile(
+            leading: Icon(Icons.memory_outlined),
+            title: Text('모델'),
+            subtitle: Text(_settings.llmModel),
+            trailing: Icon(Icons.edit_outlined, size: 18),
+            onTap: _editModel,
+          ),
+          ListTile(
+            leading: Icon(Icons.wifi_tethering),
+            title: Text('연결 확인'),
+            subtitle: Text(_llmTestResult ?? '예시 문장을 보내 교정과 일정 찾기가 되는지 확인합니다'),
+            trailing: _llmTesting
+                ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                : Icon(Icons.play_arrow_outlined),
+            onTap: _llmTesting ? null : _testLlm,
+          ),
+          Divider(height: 32),
+          _sectionTitle('학기'),
+          ListTile(
+            leading: Icon(Icons.schedule),
+            title: Text('시간표'),
+            subtitle: Text('수업 시간에 쓴 필기를 그 과목 폴더에 넣고, 홈에 오늘 수업을 보여 줍니다'),
+            trailing: Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(MaterialPageRoute<Object?>(builder: (_) => TimetablePage())),
+          ),
+          ListTile(
+            leading: Icon(Icons.calendar_month),
+            title: Text('이번 주는 $week주차'),
+            subtitle: Text(start == null ? '학기 시작일 미설정' : '1주차 시작: ${fmtFull(start)}'),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: '한 주 앞으로',
+                  icon: Icon(Icons.remove_circle_outline),
+                  onPressed: week <= 1 ? null : () => _setWeek(week - 1),
+                ),
+                IconButton(
+                  tooltip: '한 주 뒤로',
+                  icon: Icon(Icons.add_circle_outline),
+                  onPressed: week >= 30 ? null : () => _setWeek(week + 1),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 32),
+          _sectionTitle('손글씨 인식'),
+          ListTile(
+            leading: Icon(
+              _modelReady ? Icons.check_circle : Icons.download_for_offline_outlined,
+              color: _modelReady ? Color(0xFF2E9E6B) : kMuted,
+            ),
+            title: Text('한국어 손글씨 모델 (Google ML Kit)'),
+            subtitle: Text(_modelReady ? '준비됨 · 기기 안에서 동작하며 인터넷이 필요 없습니다' : '아직 받지 않았습니다 (약 20MB, 한 번만)'),
+            trailing: _modelReady
+                ? null
+                : (_downloading
+                    ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                    : FilledButton(onPressed: _downloadModel, child: Text('받기'))),
+          ),
+          Divider(height: 32),
+          Padding(
+            padding: EdgeInsets.fromLTRB(16, 0, 8, 0),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text('과목과 약어', style: TextStyle(fontWeight: FontWeight.w800, color: kPrimaryFg)),
+                ),
+                TextButton.icon(
+                  onPressed: () => _editSubject(null),
+                  icon: Icon(Icons.add),
+                  label: Text('추가'),
+                ),
+              ],
+            ),
+          ),
+          if (_subjects.isEmpty)
+            Padding(
+              padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Text('과목을 넣어 두면 "데구 과제"를 데이터구조 과제로 읽습니다.', style: TextStyle(color: kMuted)),
+            ),
+          for (final s in _subjects)
+            ListTile(
+              leading: CircleAvatar(backgroundColor: Color(s.color), radius: 10),
+              title: Text(s.name),
+              subtitle: Text(s.aliases.isEmpty ? '약어 없음' : s.aliases.join(', ')),
+              trailing: Icon(Icons.chevron_right),
+              onTap: () => _editSubject(s),
+            ),
+          Divider(height: 32),
+          _sectionTitle('일정 통계'),
+          ListTile(
+            leading: Icon(Icons.insights),
+            title: Text('찾은 일정 $_shown건 · 등록 $_accepted건 · 확인 필요 $_pendingCount건'),
+            subtitle: Text('등록률 $rate · 확인 필요는 날짜나 종류가 빠져 등록하지 못한 줄입니다(플래너에서 채워 등록)'),
+          ),
+          Divider(height: 32),
+          _sectionTitle('앱 정보'),
+          ListTile(
+            leading: Icon(Icons.slideshow_outlined),
+            title: Text('사용법 다시 보기'),
+            trailing: Icon(Icons.chevron_right),
+            onTap: _showTutorial,
+          ),
+          ListTile(
+            leading: Icon(Icons.info_outline),
+            title: Text('잉크픽 1.6.0'),
+            subtitle: Text('필기 인식: Google ML Kit(기기 안에서 처리)\nAI 교정·일정 찾기·문서 정리: Google Gemini API\n노트와 일정은 이 기기에만 저장됩니다'),
+            isThreeLine: true,
+          ),
+        ],
+      ),
+    );
+  }
+
+  double _nearestRowHeight(double v) {
+    const options = <double>[52, 64, 84];
+    var best = options.first;
+    for (final o in options) {
+      if ((o - v).abs() < (best - v).abs()) best = o;
+    }
+    return best;
+  }
+
+  Widget _sectionTitle(String text) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+      child: Text(text, style: TextStyle(fontWeight: FontWeight.w800, color: kPrimaryFg)),
+    );
+  }
+}

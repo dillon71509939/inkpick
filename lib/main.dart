@@ -1,0 +1,77 @@
+// 잉크픽 — 손으로 쓰면 텍스트로 바꾸고, 쓰는 중에 일정을 찾아 캘린더에 넣어 주는 필기 노트앱
+import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+
+import 'db/app_database.dart';
+import 'ui/splash_page.dart';
+import 'ui/theme.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  // 저장해 둔 화면 모드(자동/라이트/다크)를 먼저 읽는다. 못 읽으면 자동으로 시작한다.
+  try {
+    appThemeMode.value = themeModeFromName(await AppDatabase.instance.getSetting('theme_mode'));
+  } catch (_) {
+    // 저장소 문제는 첫 화면에서 다시 알린다
+  }
+  runApp(const InkPickApp());
+}
+
+class InkPickApp extends StatelessWidget {
+  const InkPickApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: appThemeMode,
+      builder: (BuildContext context, ThemeMode mode, Widget? child) => MaterialApp(
+        title: '잉크픽',
+        debugShowCheckedModeBanner: false,
+        theme: buildAppTheme(Brightness.light),
+        darkTheme: buildAppTheme(Brightness.dark),
+        themeMode: mode,
+        locale: const Locale('ko'),
+        supportedLocales: const [Locale('ko'), Locale('en')],
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        builder: (BuildContext context, Widget? page) => _BrightnessSync(child: page ?? const SizedBox.shrink()),
+        // 로고 화면 → (처음이면) 소개·설정 → 홈
+        home: const SplashPage(),
+      ),
+    );
+  }
+}
+
+/// 지금 화면이 밝은지 어두운지를 [AppColors.dark]에 맞춰 놓는다.
+/// 색을 돌려주는 getter(kBackground 등)는 이 값을 보고 색을 고른다.
+/// 밝기가 바뀌면 아래의 모든 화면을 다시 그리게 한다(색을 상수처럼 쓰는 위젯은 스스로 다시 그리지 않으므로).
+class _BrightnessSync extends StatefulWidget {
+  final Widget child;
+  const _BrightnessSync({required this.child});
+
+  @override
+  State<_BrightnessSync> createState() => _BrightnessSyncState();
+}
+
+class _BrightnessSyncState extends State<_BrightnessSync> {
+  bool? _applied;
+
+  void _rebuildAll(Element element) {
+    element.markNeedsBuild();
+    element.visitChildren(_rebuildAll);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    AppColors.dark = dark;
+    if (_applied != null && _applied != dark) {
+      // 이번 그리기가 끝난 뒤 아래 화면 전체를 한 번 더 그린다
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        context.visitChildElements(_rebuildAll);
+      });
+    }
+    _applied = dark;
+    return widget.child;
+  }
+}
