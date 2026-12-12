@@ -1,0 +1,72 @@
+:root {
+  --bg: #f4f6f9; --card: #fff; --text: #1a1a1a; --muted: #6b7280; --rule: #e3e7ed;
+  --primary: #1f3a5f; --primary-fg: #fff; --selected: #e6edf7; --danger: #c0392b;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #14171c; --card: #1e232b; --text: #eceff3; --muted: #9aa3b0; --rule: #2c333e;
+          --primary: #8fb4e8; --primary-fg: #10151c; --selected: #263242; --danger: #ef8a7f; }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 15px/1.5 system-ui, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; background: var(--bg); color: var(--text); }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--rule); background: var(--card); border-radius: 8px; padding: 6px 12px; }
+button.primary { background: var(--primary); color: var(--primary-fg); border-color: transparent; font-weight: 700; }
+button.link { border: 0; background: none; padding: 4px 6px; color: var(--muted); }
+button.danger { color: var(--danger); }
+button[aria-pressed="true"] { background: var(--selected); border-color: var(--primary); font-weight: 700; }
+input { border: 1px solid var(--rule); background: var(--card); border-radius: 8px; padding: 6px 10px; min-width: 0; }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.error { color: var(--danger); min-height: 1.5em; }
+
+#login { max-width: 360px; margin: 18vh auto 0; padding: 0 16px; text-align: center; }
+#login h1 { font-size: 32px; margin: 0 0 8px; }
+#login p { color: var(--muted); }
+#google-button { display: flex; justify-content: center; min-height: 44px; margin: 24px 0 12px; }
+#dev-login { display: flex; gap: 8px; justify-content: center; }
+
+#app { display: grid; grid-template-columns: 280px 1fr; height: 100%; }
+#side { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-right: 1px solid var(--rule); min-height: 0; }
+#side header, #side footer { display: flex; justify-content: space-between; align-items: center; }
+#sync-state { font-size: 12px; color: var(--muted); }
+#sync-state[data-state="ok"]::before { content: "● "; color: #2e9e6b; }
+#sync-state[data-state="off"]::before { content: "● "; color: var(--danger); }
+#who { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#notes { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; }
+#notes li button { width: 100%; text-align: left; border: 0; background: none; border-radius: 10px; padding: 9px 10px; }
+#notes li button[aria-current="true"] { background: var(--selected); }
+#notes .t { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+#notes .s { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+
+#editor { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+#empty { margin: auto; color: var(--muted); padding: 24px; text-align: center; }
+#note { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+#bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--rule); }
+#back { display: none; font-size: 20px; }
+#title { flex: 1 1 200px; font-weight: 700; font-size: 17px; border-color: transparent; background: none; }
+#title:hover, #title:focus { border-color: var(--rule); background: var(--card); }
+#tools { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+#colors { display: inline-flex; gap: 4px; margin: 0 4px; }
+#colors button { width: 24px; height: 24px; padding: 0; border-radius: 50%; border: 2px solid transparent; }
+#colors button[aria-pressed="true"] { border-color: var(--text); }
+/* 종이는 앱과 같게 항상 밝다 */
+#paper-wrap { position: relative; overflow: auto; flex: 1; background: #fcfcf8; touch-action: none; }
+#paper { display: block; touch-action: none; }
+#paper-wrap[data-tool="text"] #paper { cursor: text; }
+#paper-wrap[data-tool="eraser"] #paper { cursor: cell; }
+#typed { position: absolute; left: 0; top: 0; pointer-events: none; }
+#typed .box { position: absolute; pointer-events: auto; font-size: 20px; line-height: 1; color: #1a1a1a; white-space: pre;
+  border: 1px dashed transparent; border-radius: 4px; padding: 0 2px; background: none; min-width: 20px; }
+#typed .box:hover, #typed .box:focus { border-color: #9aa3b0; outline: none; }
+#text-panel { border-top: 1px solid var(--rule); max-height: 32%; overflow: auto; padding: 8px 14px; }
+#text-panel summary { cursor: pointer; font-weight: 700; }
+#text-panel small { color: var(--muted); font-weight: 400; margin-left: 6px; }
+#lines { margin: 8px 0 0; padding-left: 28px; }
+#lines:empty::after { content: "아직 변환된 글이 없습니다."; color: var(--muted); margin-left: -28px; }
+
+@media (max-width: 720px) {
+  #app { grid-template-columns: 1fr; }
+  #app[data-view="note"] #side, #app:not([data-view="note"]) #editor { display: none; }
+  #back { display: inline-block; }
+}
+@media (prefers-reduced-motion: no-preference) { button { transition: background .12s; } }

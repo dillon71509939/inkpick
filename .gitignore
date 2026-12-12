@@ -10,3 +10,9 @@ secrets.json
 dist/
 analyze_result.txt
 test_result.txt
+
+# 서버
+server/node_modules/
+server/data/
+server/deploy/.env
+.env

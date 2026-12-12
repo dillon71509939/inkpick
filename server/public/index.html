@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>잉크픽</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<!-- 로그인 전 -->
+<main id="login" hidden>
+  <h1>잉크픽</h1>
+  <p>앱에서 쓴 필기를 여기서 그대로 보고 고칠 수 있습니다.</p>
+  <div id="google-button"></div>
+  <form id="dev-login" hidden>
+    <input id="dev-name" value="dev" aria-label="개발용 이름">
+    <button>개발용 로그인</button>
+  </form>
+  <p id="login-error" class="error" role="alert"></p>
+</main>
+
+<!-- 로그인 후 -->
+<div id="app" hidden>
+  <aside id="side">
+    <header>
+      <strong>잉크픽</strong>
+      <span id="sync-state" title="서버와의 연결 상태">연결 중</span>
+    </header>
+    <button id="new-note" class="primary">새 노트</button>
+    <input id="search" type="search" placeholder="노트 검색" aria-label="노트 검색">
+    <ul id="notes"></ul>
+    <footer>
+      <span id="who"></span>
+      <button id="logout" class="link">로그아웃</button>
+    </footer>
+  </aside>
+
+  <section id="editor">
+    <p id="empty">왼쪽에서 노트를 고르거나 새 노트를 만드세요.</p>
+    <div id="note" hidden>
+      <div id="bar">
+        <button id="back" class="link" aria-label="노트 목록으로">←</button>
+        <input id="title" placeholder="제목" aria-label="제목">
+        <div id="tools" role="toolbar" aria-label="도구">
+          <button data-tool="pen" aria-pressed="true">펜</button>
+          <button data-tool="highlighter" aria-pressed="false">형광펜</button>
+          <button data-tool="eraser" aria-pressed="false">지우개</button>
+          <button data-tool="text" aria-pressed="false">글자</button>
+          <span id="colors"></span>
+          <button id="delete-note" class="link danger">삭제</button>
+        </div>
+      </div>
+      <div id="paper-wrap"><canvas id="paper"></canvas><div id="typed"></div></div>
+      <details id="text-panel" open>
+        <summary>변환 텍스트 <small>손글씨 인식은 앱에서 합니다</small></summary>
+        <ol id="lines"></ol>
+      </details>
+    </div>
+  </section>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

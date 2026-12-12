@@ -1,0 +1,586 @@
+// 잉크픽 웹. 앱과 같은 서버를 들여다보는 또 하나의 창문이다.
+//
+// 흐름
+//   1) 로그인해서 세션 토큰을 받는다.
+//   2) 서버에서 레코드(노트, 획, 줄)를 받아 메모리에 둔다.           ← pull
+//   3) 여기서 고친 것은 먼저 화면에 반영하고, 줄을 세워 서버로 보낸다.  ← push
+//   4) WebSocket으로 "바뀌었다"는 알림이 오면 그 뒤 번호만 다시 받는다.
+//
+// 레코드의 내용(data)은 앱이 노트를 저장하는 모양과 같다.
+//   note   { title, rowHeight, subject, fav, doc, summary, createdAt, updatedAt, trashedAt }
+//   stroke { c: 색(ARGB 정수), w: 굵기, t0: 시작 시각, r: 줄 번호(없어도 됨), p: [[x, y, 지난 시간], …] }
+//   line   { t: 글, m: 사람이 고쳤는가(1/0), r: 고치기 전 인식 결과, x, y: 키보드로 쓴 줄의 자리 }
+
+const $ = (id) => document.getElementById(id);
+const PEN_COLORS = [0xff1a1a1a, 0xff1f5fbf, 0xffc0392b, 0xff2e9e6b];
+const HIGHLIGHTER_COLORS = [0x73ffe100, 0x735fe07a, 0x73ff7db6];
+const DRAWING_ROW = -1; // 글씨가 아닌 획(형광펜)의 줄 번호. 앱과 같은 약속
+const DEVICE = 'web-' + Math.random().toString(36).slice(2, 8);
+
+const state = {
+  token: localStorage.getItem('inkpick.token') || '',
+  user: null,
+  since: 0,
+  notes: new Map(), // id → data
+  strokes: new Map(), // 노트 id → Map(획 id → data)
+  lines: new Map(), // 노트 id → Map(줄 번호 → data)
+  queue: [], // 서버로 보낼 레코드
+  pending: new Set(), // 보내는 중인 레코드의 "kind/id" (서버에서 온 예전 값이 덮지 못하게)
+  current: null, // 열려 있는 노트 id
+  tool: 'pen',
+  penColor: PEN_COLORS[0],
+  hlColor: HIGHLIGHTER_COLORS[0],
+  drawing: null, // 긋고 있는 획
+  query: '',
+};
+
+// ------------------------------------------------------------------ 서버와 말하기
+async function api(method, url, body) {
+  const res = await fetch(url, {
+    method,
+    headers: { 'content-type': 'application/json', ...(state.token ? { authorization: `Bearer ${state.token}` } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (res.status === 401 && state.token) logout();
+  if (!res.ok) throw new Error(json.error || `요청 실패 (${res.status})`);
+  return json;
+}
+
+function setSync(stateName, text) {
+  $('sync-state').dataset.state = stateName;
+  $('sync-state').textContent = text;
+}
+
+const newId = () => crypto.randomUUID().replaceAll('-', '');
+
+/** 고친 것을 줄 세운다. 같은 레코드가 이미 줄에 있으면 새것으로 바꾼다. */
+function enqueue(record) {
+  const key = `${record.kind}/${record.id}`;
+  const at = state.queue.findIndex((r) => `${r.kind}/${r.id}` === key);
+  if (at >= 0) state.queue[at] = record;
+  else state.queue.push(record);
+  state.pending.add(key);
+  schedulePush();
+}
+
+let pushTimer = null;
+let pushing = false;
+function schedulePush(delay = 250) {
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(push, delay);
+}
+
+async function push() {
+  if (pushing || state.queue.length === 0) return;
+  pushing = true;
+  const batch = state.queue.slice(0, 500);
+  try {
+    await api('POST', '/api/sync', { device: DEVICE, records: batch });
+    // 보내는 동안 같은 레코드를 또 고쳤으면 그것은 줄에 남긴다
+    state.queue = state.queue.filter((r) => !batch.includes(r));
+    for (const r of batch) {
+      const key = `${r.kind}/${r.id}`;
+      if (!state.queue.some((q) => `${q.kind}/${q.id}` === key)) state.pending.delete(key);
+    }
+    setSync('ok', '저장됨');
+  } catch (e) {
+    setSync('off', '저장 대기 중');
+    schedulePush(3000); // 끊겼으면 조금 뒤에 다시
+  } finally {
+    pushing = false;
+    if (state.queue.length) schedulePush();
+  }
+}
+
+let pulling = false;
+let pullAgain = false;
+async function pull() {
+  if (pulling) return void (pullAgain = true);
+  pulling = true;
+  try {
+    for (;;) {
+      const { records, more } = await api('GET', `/api/sync?since=${state.since}&limit=1000`);
+      for (const r of records) {
+        applyRemote(r);
+        state.since = Math.max(state.since, r.seq);
+      }
+      if (!more) break;
+    }
+    setSync('ok', state.queue.length ? '저장 중' : '저장됨');
+    renderList();
+    renderNote();
+  } catch (e) {
+    setSync('off', '연결 끊김');
+  } finally {
+    pulling = false;
+    if (pullAgain) {
+      pullAgain = false;
+      pull();
+    }
+  }
+}
+
+/** 서버에서 온 레코드 하나를 메모리에 반영한다. */
+function applyRemote(r) {
+  if (state.pending.has(`${r.kind}/${r.id}`)) return; // 내가 방금 고친 것이 곧 올라간다
+  if (r.kind === 'note') {
+    if (r.deleted) {
+      state.notes.delete(r.id);
+      state.strokes.delete(r.id);
+      state.lines.delete(r.id);
+      if (state.current === r.id) state.current = null;
+    } else state.notes.set(r.id, r.data);
+  } else if (r.kind === 'stroke' && r.noteId) {
+    const map = bucket(state.strokes, r.noteId);
+    if (r.deleted) map.delete(r.id);
+    else map.set(r.id, r.data);
+  } else if (r.kind === 'line' && r.noteId) {
+    const map = bucket(state.lines, r.noteId);
+    const row = Number(r.id.slice(r.id.lastIndexOf(':') + 1));
+    if (r.deleted) map.delete(row);
+    else map.set(row, r.data);
+  }
+}
+
+function bucket(map, key) {
+  let inner = map.get(key);
+  if (!inner) map.set(key, (inner = new Map()));
+  return inner;
+}
+
+let socket = null;
+let retry = 0;
+async function connect() {
+  try {
+    const { ticket } = await api('POST', '/api/ws-ticket');
+    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?ticket=${ticket}`);
+    socket = ws;
+    ws.onopen = () => (retry = 0);
+    ws.onmessage = (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.latest > state.since && msg.device !== DEVICE) pull();
+      else if (msg.type === 'hello') pull();
+    };
+    ws.onclose = () => {
+      if (socket !== ws || !state.token) return;
+      setSync('off', '다시 연결 중');
+      setTimeout(connect, Math.min(15000, 1000 * 2 ** retry++)); // 점점 간격을 늘려 다시 붙는다
+    };
+  } catch (e) {
+    if (state.token) setTimeout(connect, Math.min(15000, 1000 * 2 ** retry++));
+  }
+}
+
+// ------------------------------------------------------------------ 로그인
+async function boot() {
+  const config = await api('GET', '/api/config').catch(() => ({}));
+  if (state.token) {
+    try {
+      const me = await api('GET', '/api/me');
+      return enter(me.user);
+    } catch {
+      /* 토큰이 만료됐다: 아래에서 로그인 화면을 보인다 */
+    }
+  }
+  $('login').hidden = false;
+  if (config.devLogin) {
+    $('dev-login').hidden = false;
+    $('dev-login').onsubmit = async (e) => {
+      e.preventDefault();
+      await signIn('/api/auth/dev', { name: $('dev-name').value });
+    };
+  }
+  if (config.googleClientId) {
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.onload = () => {
+      google.accounts.id.initialize({
+        client_id: config.googleClientId,
+        callback: (res) => signIn('/api/auth/google', { idToken: res.credential }),
+      });
+      google.accounts.id.renderButton($('google-button'), { theme: 'outline', size: 'large', locale: 'ko' });
+    };
+    script.onerror = () => ($('login-error').textContent = '구글 로그인 버튼을 불러오지 못했습니다.');
+    document.head.append(script);
+  } else if (!config.devLogin) {
+    $('login-error').textContent = '서버에 구글 로그인이 아직 설정되지 않았습니다.';
+  }
+}
+
+async function signIn(url, body) {
+  $('login-error').textContent = '';
+  try {
+    const { token, user } = await api('POST', url, body);
+    state.token = token;
+    localStorage.setItem('inkpick.token', token);
+    enter(user);
+  } catch (e) {
+    $('login-error').textContent = e.message;
+  }
+}
+
+function enter(user) {
+  state.user = user;
+  $('login').hidden = true;
+  $('app').hidden = false;
+  $('who').textContent = user.email || user.name;
+  pull();
+  connect();
+}
+
+function logout() {
+  state.token = '';
+  localStorage.removeItem('inkpick.token');
+  socket?.close();
+  location.reload();
+}
+
+// ------------------------------------------------------------------ 노트 목록
+const liveNotes = () => [...state.notes.entries()].filter(([, n]) => !n.trashedAt);
+
+function noteText(id) {
+  const lines = state.lines.get(id);
+  if (!lines) return '';
+  return [...lines.entries()].sort((a, b) => a[0] - b[0]).map(([, l]) => (l.t || '').trim()).filter(Boolean).join(' ');
+}
+
+function renderList() {
+  const q = state.query.trim().toLowerCase();
+  const list = liveNotes()
+    .filter(([id, n]) => !q || (n.title || '').toLowerCase().includes(q) || noteText(id).toLowerCase().includes(q))
+    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  const ul = $('notes');
+  ul.replaceChildren(
+    ...list.map(([id, n]) => {
+      const li = document.createElement('li');
+      const button = document.createElement('button');
+      button.setAttribute('aria-current', String(id === state.current));
+      const t = document.createElement('span');
+      t.className = 't';
+      t.textContent = n.title || '(제목 없음)';
+      const s = document.createElement('span');
+      s.className = 's';
+      const date = n.updatedAt ? new Date(n.updatedAt).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric' }) : '';
+      s.textContent = [date, n.summary || noteText(id)].filter(Boolean).join(' · ');
+      button.append(t, s);
+      button.onclick = () => openNote(id);
+      li.append(button);
+      return li;
+    }),
+  );
+}
+
+function openNote(id) {
+  state.current = id;
+  $('app').dataset.view = id ? 'note' : 'list';
+  renderList();
+  renderNote(true);
+}
+
+/** 노트의 정보(제목 등)를 고치고 서버로 보낸다. 고친 시각도 같이 바꾼다. */
+function touchNote(id, change = {}) {
+  const note = { ...(state.notes.get(id) || {}), ...change, updatedAt: Date.now() };
+  state.notes.set(id, note);
+  enqueue({ kind: 'note', id, data: note });
+  renderList();
+}
+
+// ------------------------------------------------------------------ 종이 그리기
+const paper = $('paper');
+const ctx = paper.getContext('2d');
+const rowHeightOf = (id) => state.notes.get(id)?.rowHeight || 64;
+const css = (argb) => `rgba(${(argb >> 16) & 255},${(argb >> 8) & 255},${argb & 255},${((argb >>> 24) & 255) / 255})`;
+const isHighlighter = (s) => ((s.c >>> 24) & 255) < 255;
+
+function renderNote(resetScroll = false) {
+  const id = state.current;
+  const note = id ? state.notes.get(id) : null;
+  $('empty').hidden = !!note;
+  $('note').hidden = !note;
+  if (!note) return;
+  if (document.activeElement !== $('title')) $('title').value = note.title || '';
+  drawPaper();
+  renderTyped();
+  renderLines();
+  if (resetScroll) $('paper-wrap').scrollTo(0, 0);
+}
+
+function drawPaper() {
+  const id = state.current;
+  if (!id) return;
+  const wrap = $('paper-wrap');
+  const rowH = rowHeightOf(id);
+  const strokes = [...(state.strokes.get(id)?.values() || [])];
+  if (state.drawing) strokes.push(state.drawing);
+  // 종이 크기: 필기가 있는 곳보다 넉넉하게, 화면보다 작지 않게
+  let maxX = 0;
+  let maxY = 0;
+  for (const s of strokes) for (const p of s.p) (maxX = Math.max(maxX, p[0])), (maxY = Math.max(maxY, p[1]));
+  for (const l of state.lines.get(id)?.values() || []) if (l.y != null) maxY = Math.max(maxY, l.y);
+  const width = Math.max(wrap.clientWidth, Math.ceil(maxX + 80));
+  const height = Math.max(wrap.clientHeight, Math.ceil(maxY / rowH + 6) * rowH);
+  const ratio = window.devicePixelRatio || 1;
+  if (paper.width !== Math.round(width * ratio) || paper.height !== Math.round(height * ratio)) {
+    paper.width = Math.round(width * ratio);
+    paper.height = Math.round(height * ratio);
+    paper.style.width = width + 'px';
+    paper.style.height = height + 'px';
+  }
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.fillStyle = '#fcfcf8';
+  ctx.fillRect(0, 0, width, height);
+  ctx.strokeStyle = '#dde3ea';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let y = rowH; y < height; y += rowH) {
+    ctx.moveTo(0, y + 0.5);
+    ctx.lineTo(width, y + 0.5);
+  }
+  ctx.stroke();
+  // 형광펜을 먼저(글씨 아래에), 그 위에 펜
+  for (const s of strokes) if (isHighlighter(s)) drawStroke(s);
+  for (const s of strokes) if (!isHighlighter(s)) drawStroke(s);
+}
+
+function drawStroke(s) {
+  const p = s.p;
+  if (!p.length) return;
+  ctx.strokeStyle = ctx.fillStyle = css(s.c);
+  ctx.lineWidth = s.w;
+  ctx.lineCap = isHighlighter(s) ? 'butt' : 'round';
+  ctx.lineJoin = 'round';
+  if (p.length === 1) {
+    ctx.beginPath();
+    ctx.arc(p[0][0], p[0][1], s.w / 2, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+  // 점 사이를 곡선으로 이어 부드럽게 보이게 한다
+  ctx.beginPath();
+  ctx.moveTo(p[0][0], p[0][1]);
+  for (let i = 1; i < p.length - 1; i++) {
+    ctx.quadraticCurveTo(p[i][0], p[i][1], (p[i][0] + p[i + 1][0]) / 2, (p[i][1] + p[i + 1][1]) / 2);
+  }
+  ctx.lineTo(p[p.length - 1][0], p[p.length - 1][1]);
+  ctx.stroke();
+}
+
+// ------------------------------------------------------------------ 펜, 형광펜, 지우개
+function pointOf(e) {
+  const box = paper.getBoundingClientRect();
+  return [Math.round((e.clientX - box.left) * 10) / 10, Math.round((e.clientY - box.top) * 10) / 10];
+}
+
+paper.addEventListener('pointerdown', (e) => {
+  if (!state.current || e.button > 0) return;
+  const [x, y] = pointOf(e);
+  if (state.tool === 'text') {
+    e.preventDefault(); // 종이가 초점을 가져가서 방금 만든 입력 칸이 바로 닫히지 않게
+    return void startTyping(x, y);
+  }
+  paper.setPointerCapture(e.pointerId);
+  if (state.tool === 'eraser') return void eraseAt(x, y);
+  const hl = state.tool === 'highlighter';
+  state.drawing = {
+    c: hl ? state.hlColor : state.penColor,
+    w: hl ? 18 : 3,
+    t0: Date.now(),
+    ...(hl ? { r: DRAWING_ROW } : {}),
+    p: [[x, y, 0]],
+  };
+});
+
+paper.addEventListener('pointermove', (e) => {
+  if (!paper.hasPointerCapture(e.pointerId)) return;
+  // 브라우저가 한 화면 사이에 모아 둔 점까지 다 받아야 빠르게 쓴 글씨가 각지지 않는다
+  for (const ev of e.getCoalescedEvents?.() ?? [e]) {
+    const [x, y] = pointOf(ev);
+    if (state.tool === 'eraser') eraseAt(x, y);
+    else if (state.drawing) state.drawing.p.push([x, y, Date.now() - state.drawing.t0]);
+  }
+  if (state.drawing) drawPaper();
+});
+
+function endStroke(e) {
+  if (!paper.hasPointerCapture(e.pointerId)) return;
+  paper.releasePointerCapture(e.pointerId);
+  const stroke = state.drawing;
+  state.drawing = null;
+  if (!stroke) return;
+  const id = newId();
+  bucket(state.strokes, state.current).set(id, stroke);
+  enqueue({ kind: 'stroke', id, noteId: state.current, data: stroke });
+  touchNote(state.current);
+  drawPaper();
+}
+paper.addEventListener('pointerup', endStroke);
+paper.addEventListener('pointercancel', endStroke);
+
+/** (x, y) 가까이를 지나는 획을 지운다(획 단위 지우개). */
+function eraseAt(x, y) {
+  const map = state.strokes.get(state.current);
+  if (!map) return;
+  let erased = false;
+  for (const [id, s] of map) {
+    const reach = 8 + s.w / 2;
+    if (s.p.some((p) => Math.abs(p[0] - x) <= reach && Math.abs(p[1] - y) <= reach)) {
+      map.delete(id);
+      enqueue({ kind: 'stroke', id, noteId: state.current, deleted: true });
+      erased = true;
+    }
+  }
+  if (erased) {
+    touchNote(state.current);
+    drawPaper();
+  }
+}
+
+// ------------------------------------------------------------------ 키보드로 쓴 줄
+function renderTyped() {
+  const layer = $('typed');
+  const editing = layer.querySelector('.box:focus');
+  const lines = state.lines.get(state.current) || new Map();
+  const rowH = rowHeightOf(state.current);
+  for (const box of [...layer.children]) if (box !== editing) box.remove();
+  for (const [row, l] of lines) {
+    if (l.x == null || l.y == null) continue;
+    if (editing && Number(editing.dataset.row) === row) continue;
+    layer.append(typedBox(row, l.x, l.y, l.t || '', rowH));
+  }
+}
+
+function typedBox(row, x, y, text, rowH) {
+  const box = document.createElement('div');
+  box.className = 'box';
+  box.contentEditable = 'plaintext-only';
+  box.spellcheck = false;
+  box.dataset.row = row;
+  box.style.left = x + 'px';
+  box.style.top = y + 'px';
+  box.style.fontSize = Math.round(rowH * 0.4) + 'px';
+  box.style.height = Math.round(rowH * 0.5) + 'px';
+  box.textContent = text;
+  box.setAttribute('aria-label', '키보드로 쓴 줄');
+  box.addEventListener('keydown', (e) => {
+    if (e.isComposing) return; // 한글을 조합하는 중의 엔터는 글자 확정이다
+    if (e.key === 'Enter' || e.key === 'Escape') {
+      e.preventDefault();
+      box.blur();
+    }
+  });
+  box.addEventListener('blur', () => commitTyped(box, x, y));
+  return box;
+}
+
+function startTyping(x, y) {
+  const rowH = rowHeightOf(state.current);
+  const lines = bucket(state.lines, state.current);
+  let row = Math.max(0, Math.floor(y / rowH)); // 그 자리의 줄 번호. 이미 쓰는 번호면 아래의 빈 번호
+  while (lines.has(row)) row++;
+  const box = typedBox(row, x, Math.round(y - rowH * 0.25), '', rowH);
+  $('typed').append(box);
+  setTimeout(() => box.focus(), 0);
+}
+
+function commitTyped(box, x, y) {
+  const row = Number(box.dataset.row);
+  const text = box.textContent.replace(/\n/g, ' ').trim();
+  const lines = bucket(state.lines, state.current);
+  const id = `${state.current}:${row}`;
+  const old = lines.get(row);
+  const top = parseFloat(box.style.top);
+  if (!text) {
+    if (old) {
+      lines.delete(row);
+      enqueue({ kind: 'line', id, noteId: state.current, deleted: true });
+      touchNote(state.current);
+    }
+  } else if (!old || old.t !== text) {
+    const data = { t: text, m: 1, x, y: top };
+    lines.set(row, data);
+    enqueue({ kind: 'line', id, noteId: state.current, data });
+    touchNote(state.current);
+  }
+  renderTyped();
+  renderLines();
+}
+
+function renderLines() {
+  const lines = [...(state.lines.get(state.current)?.entries() || [])]
+    .filter(([, l]) => (l.t || '').trim())
+    .sort((a, b) => (a[1].y ?? a[0] * rowHeightOf(state.current)) - (b[1].y ?? b[0] * rowHeightOf(state.current)));
+  $('lines').replaceChildren(
+    ...lines.map(([, l]) => {
+      const li = document.createElement('li');
+      li.textContent = l.t.trim();
+      return li;
+    }),
+  );
+}
+
+// ------------------------------------------------------------------ 버튼들
+function renderColors() {
+  const hl = state.tool === 'highlighter';
+  const colors = hl ? HIGHLIGHTER_COLORS : PEN_COLORS;
+  const current = hl ? state.hlColor : state.penColor;
+  $('colors').hidden = state.tool === 'eraser' || state.tool === 'text';
+  $('colors').replaceChildren(
+    ...colors.map((c, i) => {
+      const b = document.createElement('button');
+      b.style.background = css((c | 0xff000000) >>> 0);
+      b.setAttribute('aria-pressed', String(c === current));
+      b.setAttribute('aria-label', `색 ${i + 1}`);
+      b.onclick = () => {
+        if (hl) state.hlColor = c;
+        else state.penColor = c;
+        renderColors();
+      };
+      return b;
+    }),
+  );
+}
+
+for (const b of document.querySelectorAll('[data-tool]')) {
+  b.onclick = () => {
+    state.tool = b.dataset.tool;
+    for (const o of document.querySelectorAll('[data-tool]')) o.setAttribute('aria-pressed', String(o === b));
+    $('paper-wrap').dataset.tool = state.tool;
+    renderColors();
+  };
+}
+
+$('new-note').onclick = () => {
+  const id = newId();
+  const now = Date.now();
+  state.notes.set(id, { title: '', rowHeight: 64, createdAt: now, updatedAt: now });
+  enqueue({ kind: 'note', id, data: state.notes.get(id) });
+  openNote(id);
+  $('title').focus();
+};
+
+let titleTimer = null;
+$('title').oninput = () => {
+  clearTimeout(titleTimer);
+  const id = state.current;
+  titleTimer = setTimeout(() => touchNote(id, { title: $('title').value.trim() }), 400); // 글자마다 보내지 않는다
+};
+
+$('delete-note').onclick = () => {
+  const id = state.current;
+  if (!id || !confirm('노트를 휴지통으로 옮길까요? 앱의 휴지통에서 30일 안에 되살릴 수 있습니다.')) return;
+  touchNote(id, { trashedAt: Date.now() });
+  openNote(null);
+};
+
+$('back').onclick = () => openNote(null);
+$('search').oninput = (e) => ((state.query = e.target.value), renderList());
+$('logout').onclick = logout;
+window.addEventListener('resize', drawPaper);
+window.addEventListener('online', () => (push(), pull()));
+window.addEventListener('beforeunload', (e) => {
+  if (state.queue.length) e.preventDefault(); // 아직 못 보낸 것이 있으면 나가기 전에 묻는다
+});
+
+renderColors();
+boot();

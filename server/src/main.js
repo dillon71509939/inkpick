@@ -1,0 +1,46 @@
+// 서버를 켜는 곳. 설정은 전부 환경 변수로 받는다(비밀값을 코드에 적지 않는다).
+//   PORT              듣는 포트 (기본 8080)
+//   DATA_DIR          DB 파일을 둘 폴더 (기본 ./data). Docker에서는 볼륨에 연결한다
+//   SESSION_SECRET    세션 토큰 서명용 비밀값, 32자 이상 (필수)
+//   GOOGLE_CLIENT_IDS 구글 OAuth 클라이언트 ID. 여러 개면 쉼표로 구분. 첫 번째가 웹용
+//   DEV_LOGIN=1       개발용 로그인 허용. 운영에서는 주지 않는다
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openDb } from './db.js';
+import { Auth } from './auth.js';
+import { createApp } from './app.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const port = Number(process.env.PORT ?? 8080);
+const dataDir = process.env.DATA_DIR ?? path.join(here, '..', 'data');
+const googleClientIds = (process.env.GOOGLE_CLIENT_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+const devLogin = process.env.DEV_LOGIN === '1';
+
+mkdirSync(dataDir, { recursive: true });
+const store = openDb(path.join(dataDir, 'inkpick.db'));
+const auth = new Auth({ secret: process.env.SESSION_SECRET ?? '', googleClientIds });
+const server = createApp({
+  store,
+  auth,
+  googleClientIds,
+  devLogin,
+  publicDir: path.join(here, '..', 'public'),
+  log: (...a) => console.log(new Date().toISOString(), ...a),
+});
+
+server.listen(port, () => {
+  console.log(`잉크픽 서버가 ${port}번 포트에서 듣고 있습니다. 구글 클라이언트 ${googleClientIds.length}개, 개발 로그인 ${devLogin ? '켜짐' : '꺼짐'}`);
+  if (googleClientIds.length === 0 && !devLogin) console.log('경고: GOOGLE_CLIENT_IDS가 없어 아무도 로그인할 수 없습니다.');
+});
+
+// 컨테이너가 멈출 때 하던 일을 마치고 DB를 닫는다
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.on(signal, () => {
+    server.close(() => {
+      store.close();
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  });
+}

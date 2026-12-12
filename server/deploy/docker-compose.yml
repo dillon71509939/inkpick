@@ -1,0 +1,19 @@
+# NAS에 올리는 예시. 같은 폴더에 .env 파일을 만들어 비밀값을 넣는다(.env는 깃에 올리지 않는다).
+#
+#   .env 내용:
+#     SESSION_SECRET=여기에_32자_이상_무작위_글자      ← 터미널에서 `openssl rand -base64 48` 로 만든다
+#     GOOGLE_CLIENT_IDS=웹용_클라이언트_ID.apps.googleusercontent.com
+#
+# Cloudflare 터널에는 "memo.도메인 → http://NAS주소:8787" 경로를 하나 추가한다.
+services:
+  inkpick-server:
+    image: ghcr.io/dillon71509939/inkpick-server:latest
+    container_name: inkpick-server
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8787:8080"
+    volumes:
+      - ./data:/data          # 노트가 들어 있는 DB 파일. 이 폴더를 백업하면 된다
+    labels:
+      - com.centurylinklabs.watchtower.enable=true   # Watchtower가 새 이미지를 받아 다시 켠다

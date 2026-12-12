@@ -1,0 +1,73 @@
+# 잉크픽 동기화 서버
+
+앱과 웹이 같은 노트를 보게 하는 서버. 노트의 속은 해석하지 않고, 앱과 웹이 보내는 **레코드**에 번호를 매겨 보관하고 "바뀌었다"고 알려 주는 일만 한다.
+
+```
+앱(Flutter) ─┐
+             ├─ https://memo.도메인 ─ Cloudflare 터널 ─ NAS (이 컨테이너 + data 폴더)
+웹(public/) ─┘
+```
+
+## 생각하는 방법
+
+| 말 | 뜻 |
+|---|---|
+| 레코드 | `(kind, id)`로 구분되는 한 조각. 노트 한 개, 획 한 개, 글 한 줄 |
+| seq | 서버가 받은 순서대로 매기는 번호. 기기는 "N번까지 받았다"만 기억한다 |
+| pull | `GET /api/sync?since=N` → N번 뒤에 바뀐 레코드만 받는다 |
+| push | `POST /api/sync` → 고친 레코드를 보낸다. 같은 `(kind, id)`는 나중에 도착한 것이 이긴다 |
+| 알림 | WebSocket으로 `{type:"changed", latest}`. 내용은 싣지 않는다. 받은 기기가 pull 한다 |
+
+획은 한 번 그으면 바뀌지 않고 "있다/지웠다"뿐이라, 두 기기에서 동시에 그어도 둘 다 남는다. 글 한 줄을 두 기기에서 동시에 고치면 나중에 도착한 쪽이 남는다.
+
+## 레코드 종류와 내용
+
+내용(`data`)은 앱이 노트를 저장하는 모양과 같다.
+
+| kind | id | noteId | data |
+|---|---|---|---|
+| `note` | 노트 고유 id | – | `title, rowHeight, subject(폴더 id), fav, doc, summary, createdAt, updatedAt, trashedAt` |
+| `stroke` | 획 고유 id | 노트 id | `c`(색 ARGB), `w`(굵기), `t0`, `r`(줄 번호, 선택), `p: [[x, y, 지난 시간], …]` |
+| `line` | `노트id:줄번호` | 노트 id | `t`(글), `m`(사람이 고쳤는가), `r`(고치기 전), `x, y`(키보드로 쓴 줄의 자리) |
+| `folder` | 폴더 고유 id | – | `name, aliases, color` |
+| `event` | 일정 고유 id | 노트 id(선택) | 일정 한 건 |
+| `slot` | 시간표 칸 id | – | `folder, weekday, start, end, room` |
+
+## 주소
+
+| 주소 | 하는 일 |
+|---|---|
+| `POST /api/auth/google` `{idToken}` | 구글 ID 토큰을 확인하고 세션 토큰을 준다 |
+| `GET /api/me` | 내 정보와 지금 번호 |
+| `GET /api/sync?since=N&limit=500` | N번 뒤의 레코드 |
+| `POST /api/sync` `{device, records:[…]}` | 레코드 저장 |
+| `POST /api/ws-ticket` | WebSocket 입장권(30초, 한 번) |
+| `WS /ws?ticket=…` | 알림 통로 |
+| `GET /api/health` | 살아 있는지 |
+
+`/api/health`, `/api/config`, 로그인 말고는 모두 `Authorization: Bearer 세션토큰`이 필요하다.
+
+## 설정 (환경 변수)
+
+| 이름 | 뜻 |
+|---|---|
+| `SESSION_SECRET` | 세션 토큰 서명용 비밀값. 32자 이상. **깃·채팅에 올리지 않는다** |
+| `GOOGLE_CLIENT_IDS` | 구글 OAuth 클라이언트 ID. 쉼표로 여러 개. 첫 번째가 웹용 |
+| `DATA_DIR` | DB 파일 폴더(기본 `/data`) |
+| `PORT` | 포트(기본 8080) |
+| `DEV_LOGIN=1` | 개발용 로그인. 운영에서는 쓰지 않는다 |
+
+## 내 PC에서 돌려 보기
+
+```
+cd server
+npm ci
+npm test
+DEV_LOGIN=1 SESSION_SECRET=아무거나_32자_이상_아무거나_32자_이상 npm start
+```
+
+브라우저에서 `http://localhost:8080`을 두 창으로 열고 "개발용 로그인"을 누른다. 한 창에서 그으면 다른 창에 나타난다.
+
+## 배포
+
+`deploy/docker-compose.yml` 참고. 이미지는 `main`에 올라올 때마다 GitHub Actions가 만들어 GHCR에 올린다.

@@ -1,0 +1,230 @@
+// 서버를 실제로 띄워 놓고 앱 두 대인 것처럼 요청해 본다.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import WebSocket from 'ws';
+import { openDb } from '../src/db.js';
+import { Auth } from '../src/auth.js';
+import { createApp } from '../src/app.js';
+
+const SECRET = 'test-secret-test-secret-test-secret-1234';
+
+function start(dbPath, extra = {}) {
+  const store = openDb(dbPath);
+  const auth = new Auth({
+    secret: SECRET,
+    // 구글 확인을 흉내 낸다: "good:이름" 꼴만 통과
+    verifyGoogle: async (t) => {
+      if (!t.startsWith('good-token-for-testing:')) throw new Error('bad token');
+      const name = t.split(':')[1];
+      return { sub: `g-${name}`, email: `${name}@example.com`, name };
+    },
+  });
+  const server = createApp({ store, auth, devLogin: false, googleClientIds: ['web-client-id'], ...extra });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      resolve({
+        base,
+        store,
+        stop: () => new Promise((r) => server.close(() => (store.close(), r()))),
+      });
+    });
+    server.closeAllConnections && server.on('close', () => {});
+  });
+}
+
+async function call(base, method, url, { token, body } = {}) {
+  const res = await fetch(base + url, {
+    method,
+    headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: res.status, json: await res.json() };
+}
+
+const login = async (base, name) =>
+  (await call(base, 'POST', '/api/auth/google', { body: { idToken: `good-token-for-testing:${name}` } })).json.token;
+
+async function openSocket(base, token) {
+  const { json } = await call(base, 'POST', '/api/ws-ticket', { token });
+  const ws = new WebSocket(base.replace('http', 'ws') + `/ws?ticket=${json.ticket}`);
+  const messages = [];
+  const waiters = [];
+  ws.on('message', (m) => {
+    const msg = JSON.parse(m.toString());
+    const w = waiters.shift();
+    if (w) w(msg);
+    else messages.push(msg);
+  });
+  await new Promise((resolve, reject) => (ws.once('open', resolve), ws.once('error', reject)));
+  const next = () => (messages.length ? Promise.resolve(messages.shift()) : new Promise((r) => waiters.push(r)));
+  return { ws, next, ticket: json.ticket };
+}
+
+const stroke = (id, noteId, x) => ({ kind: 'stroke', id, noteId, data: { p: [x, 1, 0, x + 5, 9, 12], c: 4279308561, w: 3 } });
+
+test('로그인: 구글 토큰이 맞아야 하고, 토큰 없이는 아무것도 못 한다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ink-'));
+  const s = await start(path.join(dir, 'a.db'));
+  try {
+    assert.equal((await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'forged-token-forged-token' } })).status, 401);
+    assert.equal((await call(s.base, 'GET', '/api/sync?since=0')).status, 401);
+    assert.equal((await call(s.base, 'GET', '/api/sync?since=0', { token: 'not-a-token' })).status, 401);
+    assert.equal((await call(s.base, 'POST', '/api/auth/dev', { body: { name: 'x' } })).status, 404); // 개발 로그인은 꺼져 있다
+    const token = await login(s.base, 'dillon');
+    const me = await call(s.base, 'GET', '/api/me', { token });
+    assert.equal(me.status, 200);
+    assert.equal(me.json.user.email, 'dillon@example.com');
+    // 같은 구글 계정으로 다시 로그인하면 같은 사용자다
+    const again = await call(s.base, 'GET', '/api/me', { token: await login(s.base, 'dillon') });
+    assert.equal(again.json.user.id, me.json.user.id);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('동기화: 한 기기가 올린 것을 다른 기기가 번호 뒤부터 받아 간다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ink-'));
+  const s = await start(path.join(dir, 'a.db'));
+  try {
+    const token = await login(s.base, 'dillon');
+    const first = await call(s.base, 'POST', '/api/sync', {
+      token,
+      body: {
+        device: 'tablet',
+        records: [{ kind: 'note', id: 'n1', data: { title: '자바 3주차' } }, stroke('s1', 'n1', 10), stroke('s2', 'n1', 40)],
+      },
+    });
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.json.applied.map((a) => a.seq), [1, 2, 3]);
+
+    // 웹이 처음 연다: 전부 받는다
+    const all = await call(s.base, 'GET', '/api/sync?since=0', { token });
+    assert.equal(all.json.records.length, 3);
+    assert.equal(all.json.records[0].data.title, '자바 3주차');
+    assert.equal(all.json.latest, 3);
+
+    // 웹이 획 하나를 지우고 글 한 줄을 더한다
+    await call(s.base, 'POST', '/api/sync', {
+      token,
+      body: { device: 'web', records: [{ kind: 'stroke', id: 's1', noteId: 'n1', deleted: true }, { kind: 'line', id: 'n1:0', noteId: 'n1', data: { t: '스택은 후입선출' } }] },
+    });
+    // 태블릿은 3번까지 받았으니 그 뒤만 받는다
+    const diff = await call(s.base, 'GET', '/api/sync?since=3', { token });
+    assert.deepEqual(diff.json.records.map((r) => [r.kind, r.id, r.deleted, r.device]), [
+      ['stroke', 's1', true, 'web'],
+      ['line', 'n1:0', false, 'web'],
+    ]);
+
+    // 같은 것을 또 보내도 번호가 늘지 않는다(끊겨서 다시 보낸 경우)
+    const repeat = await call(s.base, 'POST', '/api/sync', { token, body: { device: 'web', records: [{ kind: 'line', id: 'n1:0', noteId: 'n1', data: { t: '스택은 후입선출' } }] } });
+    assert.equal(repeat.json.latest, 5);
+
+    // 여러 번에 나눠 받기
+    const page = await call(s.base, 'GET', '/api/sync?since=0&limit=2', { token });
+    assert.equal(page.json.records.length, 2);
+    assert.equal(page.json.more, true);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('남의 노트는 보이지 않고, 같은 id를 써도 섞이지 않는다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ink-'));
+  const s = await start(path.join(dir, 'a.db'));
+  try {
+    const a = await login(s.base, 'dillon');
+    const b = await login(s.base, 'other');
+    await call(s.base, 'POST', '/api/sync', { token: a, body: { records: [{ kind: 'note', id: 'n1', data: { title: '내 노트' } }] } });
+    await call(s.base, 'POST', '/api/sync', { token: b, body: { records: [{ kind: 'note', id: 'n1', data: { title: '남의 노트' } }] } });
+    const mine = await call(s.base, 'GET', '/api/sync?since=0', { token: a });
+    assert.deepEqual(mine.json.records.map((r) => r.data.title), ['내 노트']);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('잘못된 요청은 저장하지 않는다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ink-'));
+  const s = await start(path.join(dir, 'a.db'));
+  try {
+    const token = await login(s.base, 'dillon');
+    const bad = [
+      { records: 'x' },
+      { records: [{ kind: 'secret', id: 'a', data: {} }] },
+      { records: [{ kind: 'note', id: '../etc', data: {} }] },
+      { records: [{ kind: 'note', id: 'ok', data: [1, 2] }] },
+      { records: [{ kind: 'note', id: 'ok', data: {} }, { kind: 'note', id: '', data: {} }] }, // 하나라도 틀리면 전부 거절
+    ];
+    for (const body of bad) assert.equal((await call(s.base, 'POST', '/api/sync', { token, body })).status, 400);
+    assert.equal((await call(s.base, 'GET', '/api/sync?since=0', { token })).json.records.length, 0);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('실시간: 한 기기가 저장하면 다른 기기에 바로 알림이 간다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ink-'));
+  const s = await start(path.join(dir, 'a.db'));
+  try {
+    const token = await login(s.base, 'dillon');
+    const other = await login(s.base, 'other');
+    const web = await openSocket(s.base, token);
+    const stranger = await openSocket(s.base, other);
+    assert.deepEqual(await web.next(), { type: 'hello', latest: 0 });
+    await stranger.next();
+
+    await call(s.base, 'POST', '/api/sync', { token, body: { device: 'tablet', records: [stroke('s1', 'n1', 1)] } });
+    assert.deepEqual(await web.next(), { type: 'changed', latest: 1, device: 'tablet' });
+
+    // 남에게는 알림이 가지 않는다
+    let leaked = false;
+    stranger.ws.on('message', () => (leaked = true));
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(leaked, false);
+
+    // 입장권은 한 번만 쓸 수 있고, 없으면 붙지 못한다
+    for (const ticket of [web.ticket, 'nope']) {
+      const ws = new WebSocket(s.base.replace('http', 'ws') + `/ws?ticket=${ticket}`);
+      const result = await new Promise((r) => (ws.once('open', () => r('open')), ws.once('error', () => r('refused'))));
+      assert.equal(result, 'refused');
+    }
+    web.ws.close();
+    stranger.ws.close();
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('서버를 껐다 켜도 남아 있고, 꺼져 있던 동안 빠진 것을 따라잡는다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ink-'));
+  const file = path.join(dir, 'a.db');
+  try {
+    let s = await start(file);
+    let token = await login(s.base, 'dillon');
+    await call(s.base, 'POST', '/api/sync', { token, body: { records: [{ kind: 'note', id: 'n1', data: { title: '꺼지기 전' } }, stroke('s1', 'n1', 1)] } });
+    await s.stop();
+
+    s = await start(file); // 다시 켠다
+    const sameToken = await call(s.base, 'GET', '/api/sync?since=0', { token }); // 예전 토큰도 그대로 통한다
+    assert.equal(sameToken.status, 200);
+    assert.equal(sameToken.json.records.length, 2);
+    await call(s.base, 'POST', '/api/sync', { token, body: { records: [stroke('s2', 'n1', 30)] } });
+    const ws = await openSocket(s.base, token);
+    assert.deepEqual(await ws.next(), { type: 'hello', latest: 3 }); // 붙자마자 "3번까지 있다"
+    const diff = await call(s.base, 'GET', '/api/sync?since=2', { token });
+    assert.deepEqual(diff.json.records.map((r) => r.id), ['s2']); // 번호가 이어지고 겹치지 않는다
+    ws.ws.close();
+    await s.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

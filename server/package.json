@@ -1,0 +1,16 @@
+{
+  "name": "inkpick-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "잉크픽 동기화 서버: 앱과 웹이 같은 노트를 보게 한다",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/main.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+  },
+  "dependencies": {
+    "jose": "^5.9.6",
+    "ws": "^8.18.0"
+  }
+}
