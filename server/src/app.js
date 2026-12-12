@@ -55,7 +55,7 @@ export function validateRecords(records) {
   }
 }
 
-export function createApp({ store, auth, publicDir, devLogin = false, googleClientIds = [], log = () => {} }) {
+export function createApp({ store, auth, publicDir, devLogin = false, googleClientIds = [], version = 'dev', log = () => {} }) {
   /** 사용자 번호 → 열려 있는 연결들 */
   const sockets = new Map();
 
@@ -109,7 +109,8 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
   async function api(req, res, url) {
     const route = `${req.method} ${url.pathname}`;
 
-    if (route === 'GET /api/health') return send(res, 200, { ok: true });
+    // version: 지금 돌고 있는 서버가 어느 커밋으로 만든 것인지. 새 버전이 실제로 올라갔는지 볼 때 쓴다
+    if (route === 'GET /api/health') return send(res, 200, { ok: true, version });
 
     // 웹페이지가 구글 로그인 버튼을 그리는 데 필요한 값(비밀이 아니다)
     if (route === 'GET /api/config') return send(res, 200, { googleClientId: googleClientIds[0] ?? '', devLogin });

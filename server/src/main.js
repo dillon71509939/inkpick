@@ -25,16 +25,19 @@ const maxUsers = number(process.env.MAX_USERS, 300);
 mkdirSync(dataDir, { recursive: true });
 const store = openDb(path.join(dataDir, 'inkpick.db'), { quotaBytes: Math.round(quotaMb * 1024 * 1024), maxUsers });
 const auth = new Auth({ secret: process.env.SESSION_SECRET ?? '', googleClientIds });
+const version = process.env.APP_VERSION || 'dev';
 const server = createApp({
   store,
   auth,
   googleClientIds,
   devLogin,
+  version,
   publicDir: path.join(here, '..', 'public'),
   log: (...a) => console.log(new Date().toISOString(), ...a),
 });
 
 server.listen(port, () => {
+  console.log(`버전 ${version}`);
   console.log(`잉크픽 서버가 ${port}번 포트에서 듣고 있습니다. 구글 클라이언트 ${googleClientIds.length}개, 개발 로그인 ${devLogin ? '켜짐' : '꺼짐'}, 한 사람 ${quotaMb || '무제한'}MB, 가입 ${maxUsers || '무제한'}명까지`);
   if (googleClientIds.length === 0 && !devLogin) console.log('경고: GOOGLE_CLIENT_IDS가 없어 아무도 로그인할 수 없습니다.');
 });

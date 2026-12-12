@@ -8,6 +8,9 @@ COPY src ./src
 COPY public ./public
 # DB 파일을 두는 곳. 반드시 볼륨에 연결한다(안 하면 컨테이너를 새로 받을 때 노트가 사라진다)
 ENV DATA_DIR=/data PORT=8080
+# 어느 커밋으로 만든 이미지인지(빌드할 때 넣는다). /api/health 에서 보인다
+ARG APP_VERSION=dev
+ENV APP_VERSION=$APP_VERSION
 RUN apk add --no-cache su-exec && mkdir -p /data && chown node:node /data
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
