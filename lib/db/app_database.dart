@@ -15,7 +15,7 @@ class AppDatabase {
     final dir = await getDatabasesPath();
     final opened = await openDatabase(
       '$dir/inkpick_v2.db',
-      version: 5,
+      version: 6,
       onUpgrade: (Database d, int oldVersion, int newVersion) async {
         // 1 → 2 (v1.0): 정리 문서, 일정 완료 표시, 일정이 나온 줄 번호
         if (oldVersion < 2) {
@@ -51,6 +51,10 @@ class AppDatabase {
           }
           await d.execute(_createShadow);
         }
+        // 5 → 6 (v1.8): 노트마다 종이 모양(줄/모눈/무지)
+        if (oldVersion < 6) {
+          await d.execute("ALTER TABLE note ADD COLUMN paper TEXT NOT NULL DEFAULT 'lined'");
+        }
       },
       onCreate: (Database d, int version) async {
         await d.execute('CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT)');
@@ -71,6 +75,7 @@ class AppDatabase {
             text TEXT NOT NULL DEFAULT '',
             subject_id INTEGER,
             row_height REAL NOT NULL DEFAULT 64,
+            paper TEXT NOT NULL DEFAULT 'lined',
             doc TEXT NOT NULL DEFAULT '',
             summary TEXT NOT NULL DEFAULT '',
             fav INTEGER NOT NULL DEFAULT 0,
@@ -460,6 +465,12 @@ class AppDatabase {
       limit: 1,
     );
     return rows.isNotEmpty;
+  }
+
+  /// 어떤 줄에서 일정을 물어봤던 기록을 지운다(그 줄을 지웠을 때).
+  Future<void> forgetSuggestions(int noteId, int row) async {
+    final d = await db;
+    await d.delete('suggestion_log', where: 'note_id = ? AND line_no = ?', whereArgs: [noteId, row]);
   }
 
   Future<void> logSuggestion(int noteId, int row, String signature, String lineText) async {

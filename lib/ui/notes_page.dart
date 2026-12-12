@@ -1096,15 +1096,15 @@ class _NotesPageState extends State<NotesPage> {
                               ? Container(
                                   padding: EdgeInsets.all(8),
                                   decoration: BoxDecoration(
-                                    color: kPaper,
-                                    border: Border.all(color: kPaperRule),
+                                    color: kNotePaper,
+                                    border: Border.all(color: kNoteRule),
                                     borderRadius: BorderRadius.circular(10),
                                   ),
                                   child: Text(
                                     n.text,
                                     maxLines: 5,
                                     overflow: TextOverflow.fade,
-                                    style: TextStyle(fontSize: 11, height: 1.4, color: kInk),
+                                    style: TextStyle(fontSize: 11, height: 1.4, color: kNoteInk),
                                   ),
                                 )
                               : LayoutBuilder(

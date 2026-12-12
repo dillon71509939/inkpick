@@ -141,6 +141,7 @@ class Note {
   Map<int, NoteLine> lines; // 줄 번호 → 변환 텍스트
   int? subjectId;
   double rowHeight;
+  String paper; // 종이 모양: 'lined'(줄), 'grid'(모눈), 'plain'(무지)
   String doc; // LLM이 정리한 문서(없으면 빈 문자열). "# 제목", "## 소제목", "- 항목" 형식
   String summary; // LLM이 쓴 한 줄 요약(없으면 빈 문자열). 목록에서 제목 아래에 보인다
   bool favorite; // 즐겨찾기
@@ -160,6 +161,7 @@ class Note {
     Map<int, NoteLine>? lines,
     this.subjectId,
     this.rowHeight = 64,
+    this.paper = 'lined',
     DateTime? createdAt,
     DateTime? updatedAt,
   })  : uid = uid ?? newUid(),
@@ -207,6 +209,7 @@ class Note {
         'text': text,
         'subject_id': subjectId,
         'row_height': rowHeight,
+        'paper': paper,
         'doc': doc,
         'summary': summary,
         'fav': favorite ? 1 : 0,
@@ -242,6 +245,7 @@ class Note {
       lines: lines,
       subjectId: r['subject_id'] as int?,
       rowHeight: (r['row_height'] as num?)?.toDouble() ?? 64,
+      paper: (r['paper'] as String?) ?? 'lined',
       doc: (r['doc'] as String?) ?? '',
       summary: (r['summary'] as String?) ?? '',
       favorite: r['fav'] == 1,

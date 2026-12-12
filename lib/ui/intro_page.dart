@@ -445,7 +445,7 @@ class _ConvertArt extends StatelessWidget {
           const SizedBox(height: 12),
           Opacity(
             opacity: arrow,
-            child: const Row(
+            child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Icon(Icons.arrow_downward, size: 18, color: kNavy),
@@ -485,7 +485,7 @@ class _ConvertArt extends StatelessWidget {
                         ),
                         Opacity(
                           opacity: fixed ? 1 : 0,
-                          child: const Icon(Icons.auto_fix_high, size: 18, color: kNavy),
+                          child: Icon(Icons.auto_fix_high, size: 18, color: kNavy),
                         ),
                       ],
                     ),

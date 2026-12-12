@@ -103,6 +103,7 @@ List<SyncRecord> noteRecords(Note n, String? folderUid) {
       data: <String, dynamic>{
         'title': n.title,
         'rowHeight': n.rowHeight,
+        if (n.paper != 'lined') 'paper': n.paper, // 기본(줄)이면 적지 않는다(예전 노트의 내용이 달라지지 않게)
         if (folderUid != null) 'subject': folderUid,
         if (n.favorite) 'fav': true,
         if (n.doc.isNotEmpty) 'doc': n.doc,
@@ -155,6 +156,7 @@ bool applyToNote(Note n, SyncRecord r, int? Function(String uid) folderIdOf) {
       final d = r.data;
       n.title = (d['title'] as String?) ?? '';
       n.rowHeight = (d['rowHeight'] as num?)?.toDouble() ?? n.rowHeight;
+      n.paper = (d['paper'] as String?) ?? 'lined';
       final folder = d['subject'] as String?;
       n.subjectId = folder == null ? null : folderIdOf(folder);
       n.favorite = d['fav'] == true;

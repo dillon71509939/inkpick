@@ -20,6 +20,7 @@ class ParseResult {
   final bool isRange; // "5주차부터 중간 범위"처럼 일정이 아니라 범위 안내인 줄
   final bool fromLlm; // 규칙 파서가 아니라 LLM이 찾아낸 일정(자동 등록하지 않고 물어본다)
   final int? timeMinutes; // 줄에 적힌 시각(자정부터 몇 분). 날짜를 못 찾았어도 시각은 여기에 남는다
+  final bool fromTitle; // 날짜를 줄이 아니라 노트 제목에서 가져왔다(자동 등록하지 않고 물어본다)
 
   const ParseResult({
     required this.raw,
@@ -34,6 +35,7 @@ class ParseResult {
     this.isRange = false,
     this.fromLlm = false,
     this.timeMinutes,
+    this.fromTitle = false,
   });
 
   /// 제안 조건: 날짜와 행위가 모두 있고, 범위 안내가 아니고, 지난 날짜가 아닐 때만.
@@ -97,7 +99,15 @@ class ParseResult {
     return '${d.year}-${d.month}-${d.day}|${type!.name}';
   }
 
-  ParseResult copyWith({DateTime? date, bool? hasTime, EventType? type, Subject? subject}) => ParseResult(
+  ParseResult copyWith({
+    DateTime? date,
+    bool? hasTime,
+    EventType? type,
+    Subject? subject,
+    String? dateExpr,
+    bool? fromTitle,
+  }) =>
+      ParseResult(
         raw: raw,
         today: today,
         date: date ?? this.date,
@@ -105,12 +115,32 @@ class ParseResult {
         type: type ?? this.type,
         subject: subject ?? this.subject,
         subjectHint: subjectHint,
-        dateExpr: dateExpr,
+        dateExpr: dateExpr ?? this.dateExpr,
         typeExpr: typeExpr,
         isRange: isRange,
         fromLlm: fromLlm,
         timeMinutes: timeMinutes,
+        fromTitle: fromTitle ?? this.fromTitle,
       );
+
+  /// 종류(시험, 과제 …)는 있는데 날짜가 없는 줄이 노트 제목의 날짜를 쓰게 한다.
+  ///
+  ///   제목: 12월 10일
+  ///   자바 시험          ← 날짜 없음 → 12월 10일 자바 시험(물어보고 등록)
+  ///
+  /// [title]은 제목을 해석한 결과. 제목에 날짜가 없거나 지난 날짜면 그대로 둔다.
+  ParseResult withTitleDate(ParseResult title) {
+    final d = title.date;
+    if (date != null || type == null || isRange || d == null || title.isRange) return this;
+    if (dateOnly(d).isBefore(today)) return this;
+    final minutes = timeMinutes;
+    return copyWith(
+      date: minutes == null ? dateOnly(d) : DateTime(d.year, d.month, d.day, minutes ~/ 60, minutes % 60),
+      hasTime: minutes != null,
+      dateExpr: '제목의 날짜 ${d.month}/${d.day}',
+      fromTitle: true,
+    );
+  }
 
   @override
   String toString() =>

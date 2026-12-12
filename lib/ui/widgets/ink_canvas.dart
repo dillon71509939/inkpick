@@ -4,6 +4,7 @@
 //  - GestureDetector가 아니라 Listener를 쓴다. GestureDetector의 드래그는 손가락이 조금 움직인 뒤에야
 //    시작으로 인정해서 획의 앞부분이 잘리고 점이 찍히지 않는다. Listener는 닿는 순간부터 그대로 받는다.
 //  - 펜 전용 모드에서는 손가락 한 개로 스크롤한다. 손가락으로 쓰는 모드에서는 두 손가락으로 스크롤한다.
+//  - 어느 모드에서든 두 손가락을 벌리거나 오므리면 종이가 커지거나 작아진다.
 //  - 펜의 옆 버튼을 누른 채 그으면 지우개가 된다.
 //
 // 그리기(펜이 밀리지 않게 세 겹으로 나눈다)
@@ -37,8 +38,9 @@ Path buildInkPath(List<InkPoint> pts) {
 }
 
 /// 반투명한 색(형광펜)은 끝을 네모나게 그린다.
+/// 색은 지금 화면에 맞춰 그린다(어두운 종이에서는 검은 펜을 밝게).
 Paint inkPaint(int color, double width) => Paint()
-  ..color = Color(color)
+  ..color = Color(displayInk(color))
   ..strokeWidth = width
   ..strokeCap = ((color >> 24) & 0xFF) < 0xFF ? StrokeCap.square : StrokeCap.round
   ..strokeJoin = StrokeJoin.round
@@ -50,6 +52,7 @@ class InkCanvas extends StatefulWidget {
   final int revision; // 획 목록이 바뀔 때마다 1씩 늘어난다(끝난 획들을 다시 그릴지 판단)
   final double rowHeight;
   final int rowCount;
+  final String paper; // 종이 모양: lined / grid / plain
   final double? activeTop; // 지금 쓰고 있는 줄의 글씨 범위(옅게 표시)
   final double? activeBottom;
   final int penColor;
@@ -60,7 +63,11 @@ class InkCanvas extends StatefulWidget {
   final ValueChanged<InkStroke> onStrokeEnd;
   final ValueChanged<Offset> onErase;
   final ValueChanged<double> onScrollBy;
+  final ValueChanged<double>? onScrollXBy; // 좌우로 밀기(확대했을 때)
   final VoidCallback onStylusSeen;
+
+  /// 두 손가락을 벌리거나 오므릴 때: (배율 변화, 두 손가락의 가운데(화면 좌표), 가운데가 움직인 거리)
+  final void Function(double factor, Offset focal, Offset pan)? onPinch;
 
   const InkCanvas({
     super.key,
@@ -68,6 +75,7 @@ class InkCanvas extends StatefulWidget {
     required this.revision,
     required this.rowHeight,
     required this.rowCount,
+    this.paper = 'lined',
     required this.activeTop,
     required this.activeBottom,
     required this.penColor,
@@ -79,6 +87,8 @@ class InkCanvas extends StatefulWidget {
     required this.onErase,
     required this.onScrollBy,
     required this.onStylusSeen,
+    this.onPinch,
+    this.onScrollXBy,
   });
 
   @override
@@ -87,7 +97,7 @@ class InkCanvas extends StatefulWidget {
 
 class _InkCanvasState extends State<InkCanvas> {
   final ValueNotifier<int> _tick = ValueNotifier<int>(0); // 맨 위 겹을 다시 그리라는 신호
-  final Set<int> _touches = <int>{}; // 지금 닿아 있는 손가락들
+  final Map<int, Offset> _touches = <int, Offset>{}; // 지금 닿아 있는 손가락들과 그 자리(화면 좌표)
 
   List<InkPoint>? _current; // 지금 긋고 있는 획
   Offset? _eraserAt; // 지우개가 지나가는 자리(동그라미 표시)
@@ -95,7 +105,9 @@ class _InkCanvasState extends State<InkCanvas> {
   bool _pointerIsTouch = false;
   bool _scrolling = false; // 손가락 하나로 스크롤 중(펜 전용 모드)
   bool _erasing = false;
-  bool _twoFinger = false; // 두 손가락 스크롤 중
+  bool _twoFinger = false; // 두 손가락으로 밀거나 확대하는 중
+  double? _pinchStart; // 두 손가락이 닿았을 때의 손가락 사이 거리
+  bool _pinching = false; // 손가락 사이 거리가 충분히 달라져서 확대·축소로 보기 시작했는가
 
   int _now() => DateTime.now().millisecondsSinceEpoch;
 
@@ -119,18 +131,23 @@ class _InkCanvasState extends State<InkCanvas> {
   void _down(PointerDownEvent e) {
     final isStylus = e.kind == PointerDeviceKind.stylus || e.kind == PointerDeviceKind.invertedStylus;
     final isTouch = e.kind == PointerDeviceKind.touch;
-    if (isTouch) _touches.add(e.pointer);
+    if (isTouch) _touches[e.pointer] = e.position;
     if (isStylus) widget.onStylusSeen();
 
-    if (_twoFinger) return; // 두 손가락 스크롤 중에는 새 입력을 받지 않는다
+    if (_twoFinger) {
+      if (!isStylus) return; // 두 손가락으로 미는 중에는 다른 손가락 입력을 받지 않는다
+      _twoFinger = false; // 손바닥 두 군데가 닿아 있어도 펜이 닿으면 펜이 우선
+    }
     if (_pointer != null) {
       if (isStylus && _pointerIsTouch) {
         _cancelCurrent(); // 손바닥이 먼저 닿아 있어도 펜이 우선
-      } else if (isTouch && _pointerIsTouch && !widget.penOnly) {
-        // 손가락으로 쓰다가 두 번째 손가락이 닿으면 → 두 손가락 스크롤
+      } else if (isTouch && _pointerIsTouch) {
+        // 손가락 하나가 닿아 있는데 두 번째 손가락이 닿으면 → 두 손가락으로 밀기·확대·축소
         _cancelCurrent();
         _pointer = null;
         _twoFinger = true;
+        _pinchStart = null;
+        _pinching = false;
         return;
       } else {
         return; // 그 밖의 추가 입력은 무시
@@ -160,12 +177,35 @@ class _InkCanvasState extends State<InkCanvas> {
 
   void _move(PointerMoveEvent e) {
     if (_twoFinger) {
-      if (_touches.contains(e.pointer)) widget.onScrollBy(-e.delta.dy / 2);
+      if (!_touches.containsKey(e.pointer)) return;
+      // 화면 좌표로 계산한다(종이 좌표는 확대하는 동안 배율이 바뀌어서 쓸 수 없다)
+      final before = _twoFingerState();
+      _touches[e.pointer] = e.position;
+      final after = _twoFingerState();
+      if (before == null || after == null) return;
+      final pan = after.$1 - before.$1;
+      final pinch = widget.onPinch;
+      if (pinch != null) {
+        // 두 손가락으로 그냥 밀 때 손가락 사이가 조금씩 흔들려도 확대되지 않게,
+        // 처음 거리에서 8% 넘게 달라진 뒤부터만 확대·축소로 본다
+        final start = _pinchStart ??= before.$2;
+        var factor = 1.0;
+        if (_pinching) {
+          factor = before.$2 < 1 ? 1.0 : after.$2 / before.$2;
+        } else if (start > 1 && (after.$2 / start - 1).abs() > 0.08) {
+          _pinching = true;
+        }
+        pinch(factor, after.$1, pan);
+      } else {
+        widget.onScrollBy(-pan.dy);
+      }
       return;
     }
+    if (_touches.containsKey(e.pointer)) _touches[e.pointer] = e.position;
     if (e.pointer != _pointer) return;
     if (_scrolling) {
       widget.onScrollBy(-e.delta.dy);
+      widget.onScrollXBy?.call(-e.delta.dx);
       return;
     }
     if (_erasing) {
@@ -182,6 +222,14 @@ class _InkCanvasState extends State<InkCanvas> {
     if (dx * dx + dy * dy < 0.25) return; // 거의 안 움직였으면 점을 더하지 않는다
     cur.add(InkPoint(e.localPosition.dx, e.localPosition.dy, _now()));
     _repaintLive();
+  }
+
+  /// 두 손가락의 (가운데, 사이 거리). 닿은 손가락이 둘이 아니면 null.
+  (Offset, double)? _twoFingerState() {
+    if (_touches.length != 2) return null;
+    final a = _touches.values.first;
+    final b = _touches.values.last;
+    return ((a + b) / 2, (a - b).distance);
   }
 
   void _up(int pointer) {
@@ -223,6 +271,8 @@ class _InkCanvasState extends State<InkCanvas> {
             painter: _PagePainter(
               rowHeight: widget.rowHeight,
               rowCount: widget.rowCount,
+              paper: widget.paper,
+              dark: AppColors.dark,
               activeTop: widget.activeTop,
               activeBottom: widget.activeBottom,
             ),
@@ -230,7 +280,7 @@ class _InkCanvasState extends State<InkCanvas> {
           RepaintBoundary(
             child: CustomPaint(
               isComplex: true,
-              painter: _StrokesPainter(strokes: widget.strokes, revision: widget.revision),
+              painter: _StrokesPainter(strokes: widget.strokes, revision: widget.revision, dark: AppColors.dark),
             ),
           ),
           RepaintBoundary(
@@ -244,34 +294,50 @@ class _InkCanvasState extends State<InkCanvas> {
   }
 }
 
-/// 바닥 겹: 종이, 쓰는 줄 표시, 밑줄
+/// 바닥 겹: 종이, 쓰는 줄 표시, 밑줄(또는 모눈)
 class _PagePainter extends CustomPainter {
   final double rowHeight;
   final int rowCount;
+  final String paper;
+  final bool dark; // 화면 밝기가 바뀌면 다시 그리려고 들고 있다
   final double? activeTop;
   final double? activeBottom;
 
   _PagePainter({
     required this.rowHeight,
     required this.rowCount,
+    required this.paper,
+    required this.dark,
     required this.activeTop,
     required this.activeBottom,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
-    canvas.drawRect(Offset.zero & size, Paint()..color = kPaper);
+    canvas.drawRect(Offset.zero & size, Paint()..color = kNotePaper);
     final top = activeTop;
     final bottom = activeBottom;
     if (top != null && bottom != null) {
       canvas.drawRect(
         Rect.fromLTRB(0, top - 6, size.width, bottom + 6),
-        Paint()..color = Color(0x0E2E75B6),
+        Paint()..color = Color(dark ? 0x162E75B6 : 0x0E2E75B6),
       );
     }
     final rule = Paint()
-      ..color = kPaperRule
+      ..color = kNoteRule
       ..strokeWidth = 1;
+    if (paper == 'grid') {
+      // 모눈: 한 줄 높이를 둘로 나눈 정사각형 칸
+      final cell = rowHeight / 2;
+      for (var y = cell; y < size.height; y += cell) {
+        canvas.drawLine(Offset(0, y), Offset(size.width, y), rule);
+      }
+      for (var x = cell; x < size.width; x += cell) {
+        canvas.drawLine(Offset(x, 0), Offset(x, size.height), rule);
+      }
+      return;
+    }
+    if (paper == 'plain') return; // 무지: 선이 없다
     for (var i = 1; i <= rowCount; i++) {
       final y = i * rowHeight;
       canvas.drawLine(Offset(0, y), Offset(size.width, y), rule);
@@ -281,7 +347,7 @@ class _PagePainter extends CustomPainter {
       Offset(28, 0),
       Offset(28, size.height),
       Paint()
-        ..color = Color(0x33C0392B)
+        ..color = Color(dark ? 0x44E57368 : 0x33C0392B)
         ..strokeWidth = 1,
     );
   }
@@ -290,6 +356,8 @@ class _PagePainter extends CustomPainter {
   bool shouldRepaint(covariant _PagePainter old) =>
       old.rowHeight != rowHeight ||
       old.rowCount != rowCount ||
+      old.paper != paper ||
+      old.dark != dark ||
       old.activeTop != activeTop ||
       old.activeBottom != activeBottom;
 }
@@ -300,8 +368,9 @@ class _StrokesPainter extends CustomPainter {
 
   final List<InkStroke> strokes;
   final int revision;
+  final bool dark;
 
-  _StrokesPainter({required this.strokes, required this.revision});
+  _StrokesPainter({required this.strokes, required this.revision, required this.dark});
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -316,7 +385,8 @@ class _StrokesPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _StrokesPainter old) => old.revision != revision || !identical(old.strokes, strokes);
+  bool shouldRepaint(covariant _StrokesPainter old) =>
+      old.revision != revision || old.dark != dark || !identical(old.strokes, strokes);
 }
 
 /// 맨 위 겹: 지금 긋고 있는 획과 지우개 표시
@@ -334,7 +404,7 @@ class _LivePainter extends CustomPainter {
         canvas.drawCircle(
           Offset(cur.first.x, cur.first.y),
           w / 2,
-          Paint()..color = Color(state.widget.penColor),
+          Paint()..color = Color(displayInk(state.widget.penColor)),
         );
       } else {
         canvas.drawPath(buildInkPath(cur), inkPaint(state.widget.penColor, w));
@@ -346,7 +416,7 @@ class _LivePainter extends CustomPainter {
         at,
         state.widget.eraserRadius,
         Paint()
-          ..color = Color(0x33000000)
+          ..color = Color(AppColors.dark ? 0x66FFFFFF : 0x33000000)
           ..style = PaintingStyle.stroke
           ..strokeWidth = 1.5,
       );
@@ -385,13 +455,13 @@ class InkThumbnail extends StatelessWidget {
       height: size,
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: kPaper,
+          color: kNotePaper,
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: kPaperRule),
+          border: Border.all(color: kNoteRule),
         ),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(10),
-          child: CustomPaint(painter: _ThumbPainter(strokes)),
+          child: CustomPaint(painter: _ThumbPainter(strokes, AppColors.dark)),
         ),
       ),
     );
@@ -400,8 +470,9 @@ class InkThumbnail extends StatelessWidget {
 
 class _ThumbPainter extends CustomPainter {
   final List<InkStroke> strokes;
+  final bool dark;
 
-  _ThumbPainter(this.strokes);
+  _ThumbPainter(this.strokes, this.dark);
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -431,7 +502,7 @@ class _ThumbPainter extends CustomPainter {
       ..isAntiAlias = true;
     for (final s in strokes) {
       if (s.points.isEmpty) continue;
-      paint.color = Color(s.color);
+      paint.color = Color(displayInk(s.color));
       paint.strokeWidth = s.isHighlighter ? 4 : 1.1;
       final path = Path()..moveTo(s.points.first.x * scale + dx, s.points.first.y * scale + dy);
       // 미리보기는 작으므로 점을 건너뛰며 잇는다
@@ -445,5 +516,5 @@ class _ThumbPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _ThumbPainter old) => old.strokes.length != strokes.length;
+  bool shouldRepaint(covariant _ThumbPainter old) => old.strokes.length != strokes.length || old.dark != dark;
 }

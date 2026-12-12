@@ -519,8 +519,8 @@ class _HomePageState extends State<HomePage> {
                                   width: 116,
                                   height: 64,
                                   decoration: BoxDecoration(
-                                    color: kPaper,
-                                    border: Border.all(color: kPaperRule),
+                                    color: kNotePaper,
+                                    border: Border.all(color: kNoteRule),
                                     borderRadius: BorderRadius.circular(10),
                                   ),
                                   child: Icon(Icons.notes, color: kNoSubject),

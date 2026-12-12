@@ -298,7 +298,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
               Padding(
                 padding: EdgeInsets.only(left: 36, top: 6),
                 child: Text(
-                  '설정 > AI에서 Gemini API 키를 넣으면 악필로 잘못 읽힌 글자를 문맥으로 고쳐 줍니다. 키가 없어도 필기·인식·일정 찾기는 동작합니다.',
+                  '설정 > AI에서 Gemini나 Claude API 키를 넣으면 악필로 잘못 읽힌 글자를 문맥으로 고쳐 줍니다. 키가 없어도 필기·인식·일정 찾기는 동작합니다.',
                   style: TextStyle(color: kMuted, fontSize: 13, height: 1.4),
                 ),
               ),

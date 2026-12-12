@@ -25,6 +25,7 @@ import '../util/dates.dart';
 import '../util/doc_structure.dart';
 import '../util/folder_rules.dart';
 import '../util/ink_rows.dart';
+import '../util/recog_fix.dart';
 import 'confirm_cards_page.dart';
 import 'theme.dart';
 import 'widgets/event_editor.dart';
@@ -78,6 +79,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   final ScheduleService _service = ScheduleService();
   final LlmService _llm = LlmService.instance;
   final ScrollController _scroll = ScrollController();
+  final ScrollController _hScroll = ScrollController(); // 확대했을 때 좌우로 미는 데 쓴다
+  final GlobalKey _viewportKey = GlobalKey(); // 종이가 보이는 영역(확대할 때 손가락 자리를 계산)
 
   // 키보드 입력(필기 화면 안에서 글자로 쓰기)
   final TextEditingController _typeController = TextEditingController();
@@ -112,7 +115,10 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   double? _lastEndX; // 마지막 획이 끝난 x좌표
   int _recognizing = 0;
   double _canvasWidth = 360; // 종이의 너비(필기 좌표 기준). 화면보다 넓을 수 있다
-  double _viewScale = 1; // 종이를 화면 너비에 맞추려고 줄인 비율(1이면 그대로)
+  double _viewScale = 1; // 종이가 화면에 그려지는 비율(화면 맞춤 × 확대)
+  double _zoom = 1; // 두 손가락으로 확대한 배율(1 = 화면 너비에 맞춤, 최대 4)
+  double? _pendingV; // 확대한 뒤 다음 그리기에서 옮길 스크롤 자리
+  double? _pendingH;
 
   /// 종이의 너비. 보통은 화면 너비지만, 더 넓은 화면(태블릿, 웹)에서 쓴 필기가 있으면 그 필기가 다 들어가는 너비다.
   /// 그러면 좁은 화면에서는 종이 전체를 줄여서 보여 준다(오른쪽이 잘리지 않게).
@@ -237,6 +243,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     _chipTimer?.cancel();
     _saveTimer?.cancel();
     _scroll.dispose();
+    _hScroll.dispose();
     _typeController.dispose();
     _typeFocus.dispose();
     super.dispose();
@@ -443,6 +450,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
       }
       for (var k = placed.length; k < old.length; k++) {
         _rowResult.remove(old[k]); // 지워진 줄
+        _dropRowEvent(old[k]);
       }
       _typeOpen = false;
       _typeRows = const <int>[];
@@ -453,6 +461,13 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     for (final (row, text) in changed) {
       _scheduleTyped(row, text);
     }
+  }
+
+  /// 고치고 있던 글 덩어리를 통째로 지운다(한 글자씩 지우지 않아도 되게).
+  void _deleteTypedBlock() {
+    if (!_typeOpen) return;
+    _typeController.clear();
+    _commitTyping();
   }
 
   /// 키보드로 쓴 줄에서도 손글씨와 같은 방식으로 일정을 찾는다.
@@ -635,18 +650,291 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     );
   }
 
-  void _cyclePenWidth() {
-    var i = 0;
-    for (var k = 0; k < kPenWidths.length; k++) {
-      if ((kPenWidths[k] - _penWidth).abs() < 0.01) i = k;
-    }
-    final next = kPenWidths[(i + 1) % kPenWidths.length];
+  void _setPenWidth(double w, {bool save = true}) {
     setState(() {
-      _penWidth = next;
+      _penWidth = w;
       _eraser = false;
     });
-    _settings.penWidth = next;
-    _db.setSetting('pen_width', '$next');
+    _settings.penWidth = w;
+    if (save) _db.setSetting('pen_width', '$w');
+  }
+
+  /// 펜 굵기를 고르는 창: 다섯 단계를 굵기 모양으로 보여 주고, 슬라이더로 그 사이 값도 고른다.
+  Future<void> _choosePenWidth() async {
+    const labels = <String>['매우 가늘게', '가늘게', '보통', '굵게', '매우 굵게'];
+    var w = _penWidth;
+    final color = Color(displayInk(_penColor));
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      backgroundColor: kCard,
+      builder: (BuildContext ctx) => StatefulBuilder(
+        builder: (BuildContext ctx, StateSetter setSheet) {
+          void pick(double v, {bool save = true}) {
+            setSheet(() => w = v);
+            _setPenWidth(v, save: save);
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(16, 0, 16, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('펜 굵기', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+                  SizedBox(height: 8),
+                  Row(
+                    children: [
+                      for (var k = 0; k < kPenWidths.length; k++)
+                        Expanded(
+                          child: Semantics(
+                            button: true,
+                            label: labels[k],
+                            selected: (kPenWidths[k] - w).abs() < 0.05,
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(12),
+                              onTap: () => pick(kPenWidths[k]),
+                              child: Container(
+                                height: 64,
+                                margin: EdgeInsets.symmetric(horizontal: 3),
+                                decoration: BoxDecoration(
+                                  color: kNotePaper,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: (kPenWidths[k] - w).abs() < 0.05 ? Color(0xFFFFB300) : kRule,
+                                    width: (kPenWidths[k] - w).abs() < 0.05 ? 3 : 1,
+                                  ),
+                                ),
+                                // 글자 대신 그 굵기의 선을 그려 보여 준다
+                                child: Center(
+                                  child: Container(
+                                    width: 34,
+                                    height: kPenWidths[k],
+                                    decoration: BoxDecoration(
+                                      color: color,
+                                      borderRadius: BorderRadius.circular(kPenWidths[k]),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Slider(
+                          min: kPenWidthMin,
+                          max: kPenWidthMax,
+                          value: w.clamp(kPenWidthMin, kPenWidthMax),
+                          label: w.toStringAsFixed(1),
+                          onChanged: (double v) => pick((v * 10).round() / 10, save: false),
+                          onChangeEnd: (double v) => pick((v * 10).round() / 10),
+                        ),
+                      ),
+                      // 지금 고른 굵기를 그대로 보여 준다
+                      SizedBox(
+                        width: 76,
+                        height: 44,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Container(
+                              width: 60,
+                              height: w,
+                              decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(w)),
+                            ),
+                            SizedBox(height: 6),
+                            Text(w.toStringAsFixed(1), style: TextStyle(fontSize: 12, color: kMuted)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------ 확대·축소
+  /// 두 손가락을 벌리거나 오므릴 때 캔버스가 부른다. [focal]과 [pan]은 화면 좌표다.
+  /// 손가락 사이에 있던 자리가 확대한 뒤에도 손가락 사이에 있도록 스크롤 자리를 같이 옮긴다.
+  void _onPinch(double factor, Offset focal, Offset pan) {
+    final box = _viewportKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || !_scroll.hasClients || !_hScroll.hasClients) return;
+    final f = box.globalToLocal(focal);
+    final old = _zoom;
+    var z = (old * factor).clamp(1.0, 4.0);
+    if (z < 1.03) z = 1.0; // 거의 원래 크기면 딱 맞춘다
+    final ratio = z / old;
+    final v = ((_pendingV ?? _scroll.offset) + f.dy) * ratio - f.dy - pan.dy;
+    final h = ((_pendingH ?? _hScroll.offset) + f.dx) * ratio - f.dx - pan.dx;
+    if (z == old && _pendingV == null) {
+      _jumpTo(v, h); // 밀기만 했으면 바로 옮긴다
+      return;
+    }
+    // 배율이 바뀌면 종이 크기가 달라지므로, 다시 그린 다음에 스크롤 자리를 옮긴다
+    final first = _pendingV == null;
+    _pendingV = v;
+    _pendingH = h;
+    if (z != old) setState(() => _zoom = z);
+    if (first) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final pv = _pendingV, ph = _pendingH;
+        _pendingV = null;
+        _pendingH = null;
+        if (mounted && pv != null && ph != null) _jumpTo(pv, ph);
+      });
+    }
+  }
+
+  void _jumpTo(double v, double h) {
+    if (_scroll.hasClients) _scroll.jumpTo(v.clamp(0.0, _scroll.position.maxScrollExtent));
+    if (_hScroll.hasClients) _hScroll.jumpTo(h.clamp(0.0, _hScroll.position.maxScrollExtent));
+  }
+
+  void _scrollXBy(double dx) {
+    if (!_hScroll.hasClients) return;
+    _hScroll.jumpTo((_hScroll.offset + dx).clamp(0.0, _hScroll.position.maxScrollExtent));
+  }
+
+  void _resetZoom() {
+    setState(() => _zoom = 1);
+    if (_hScroll.hasClients) _hScroll.jumpTo(0);
+  }
+
+  // ------------------------------------------------------------ 종이 모양·전체 지우기
+  Future<void> _choosePaper() async {
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      backgroundColor: kCard,
+      builder: (BuildContext ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final k in kPaperKinds)
+              ListTile(
+                leading: Icon(
+                  k.$1 == 'lined' ? Icons.format_align_justify : (k.$1 == 'grid' ? Icons.grid_4x4 : Icons.crop_portrait),
+                ),
+                title: Text('${k.$2} 종이'),
+                trailing: _note.paper == k.$1 ? Icon(Icons.check, color: kPrimaryFg) : null,
+                onTap: () => Navigator.of(ctx).pop(k.$1),
+              ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: Text(
+                '모양만 바뀝니다. 글씨가 줄로 묶이는 방식과 텍스트 변환은 그대로입니다.',
+                style: TextStyle(fontSize: 12, color: kMuted),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !mounted || picked == _note.paper) return;
+    setState(() => _note.paper = picked);
+    _scheduleAutosave();
+  }
+
+  /// 손글씨를 한 번에 모두 지운다. 실행 취소로 되돌릴 수 있다. 원하면 키보드로 쓴 글도 같이 지운다.
+  Future<void> _clearAll() async {
+    _commitTyping();
+    final typedRows = <int>[
+      for (final e in _note.lines.entries)
+        if (e.value.typed) e.key
+    ];
+    if (_note.strokes.isEmpty && typedRows.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('지울 내용이 없습니다.'), duration: Duration(seconds: 2)),
+      );
+      return;
+    }
+    var alsoTyped = _note.strokes.isEmpty;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) => StatefulBuilder(
+        builder: (BuildContext ctx, StateSetter setDialog) => AlertDialog(
+          title: Text('전체 지우기'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                _note.strokes.isEmpty
+                    ? '키보드로 쓴 글을 모두 지웁니다. 되돌릴 수 없습니다.'
+                    : '이 노트의 손글씨를 모두 지웁니다. 실행 취소(↶)로 되돌릴 수 있습니다.',
+              ),
+              if (typedRows.isNotEmpty && _note.strokes.isNotEmpty)
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  value: alsoTyped,
+                  title: Text('키보드로 쓴 글도 지우기'),
+                  subtitle: Text('키보드 글은 되돌릴 수 없습니다'),
+                  onChanged: (bool? v) => setDialog(() => alsoTyped = v ?? false),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text('취소')),
+            FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: Text('지우기')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final removed = List<InkStroke>.of(_note.strokes);
+    setState(() {
+      _note.strokes.clear();
+      for (final s in removed) {
+        _touchRow(_rowOf(s));
+      }
+      if (removed.isNotEmpty) {
+        _undoStack.add(_Edit(removed: removed));
+        _redoStack.clear();
+      }
+      if (alsoTyped) {
+        for (final r in typedRows) {
+          _note.lines.remove(r);
+          _rowResult.remove(r);
+          _dropRowEvent(r);
+        }
+      }
+      _activeRow = null;
+      _chip = null;
+      _revision++;
+    });
+    // 획이 없어진 줄의 텍스트(와 그 줄에서 등록한 일정)를 정리한다
+    for (final r in _dirtyRows.toList()) {
+      _recognizeRow(r, realtime: true);
+    }
+    _scheduleAutosave();
+  }
+
+  /// 줄이 없어졌을 때 그 줄에서 등록했던 일정도 지운다(캘린더에서도 지워진다).
+  /// 날짜를 잘못 써서 줄을 지우고 다시 쓰는 경우, 예전 날짜의 일정이 남지 않게 한다.
+  void _dropRowEvent(int row) {
+    final event = _rowEvent.remove(row);
+    final id = _note.id;
+    if (event == null || id == null) return;
+    _service.removeForDeletedLine(event, noteId: id, row: row).then((_) {
+      if (!mounted || _closing) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('지운 줄의 일정 "${event.title}"도 삭제했습니다.'), duration: Duration(seconds: 3)),
+      );
+    }).catchError((Object e) {
+      debugPrint('일정 삭제 실패: $e');
+    });
   }
 
   // ------------------------------------------------------------ 자동 저장·펜 멈춤 감지
@@ -695,7 +983,10 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     if (strokes.isEmpty) {
       // 획을 모두 지운 줄: 직접 입력한 글이 아니면 텍스트도 지운다
       final line = _note.lines[row];
-      if (line != null && !line.manual) _note.lines.remove(row);
+      if (line != null && !line.manual) {
+        _note.lines.remove(row);
+        _dropRowEvent(row); // 이 줄에서 등록한 일정도 같이 지운다
+      }
       _dirtyRows.remove(row);
       _rowResult.remove(row);
       if (mounted) setState(() {});
@@ -707,13 +998,14 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     final band = _bandOf(row);
     final top = band == null ? row * _note.rowHeight : band.$1 - 8;
     final height = band == null ? _note.rowHeight : (band.$2 - band.$1) + 16;
-    final candidates = await _recognizer.recognize(
+    // 모양이 비슷해 자주 틀리는 글자(빗금·괄호·초성)는 문맥에 맞는 후보를 앞으로 올린다
+    final candidates = refineCandidates(await _recognizer.recognize(
       strokes,
       areaWidth: _canvasWidth,
       areaHeight: height,
       offsetY: top,
       preContext: _previousLine(row),
-    );
+    ));
     if (!mounted) return;
     setState(() => _recognizing--);
     if ((_rowVersion[row] ?? 0) != version) return; // 그 사이 획이 바뀌었으면 이 결과는 버린다
@@ -858,6 +1150,12 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     } catch (e) {
       debugPrint('앞줄 날짜 이어받기 실패: $e');
     }
+    // 그래도 날짜가 없으면 노트 제목의 날짜를 쓴다(제목이 "12월 10일"이고 줄이 "자바 시험"인 경우)
+    try {
+      result = await _service.withTitleDate(_note, result);
+    } catch (e) {
+      debugPrint('제목 날짜 쓰기 실패: $e');
+    }
     _rowResult[row] = result; // 저장할 때 확인 카드에서 다시 쓴다
     if (!result.isSuggestible || !realtime || _closing || !_settings.suggestEnabled) return;
     final id = _note.id;
@@ -885,7 +1183,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     final ok = await _service.shouldSuggest(noteId: id, row: row, result: result);
     if (!mounted || !ok) return;
 
-    if (_settings.autoRegister && !result.fromLlm) {
+    if (_settings.autoRegister && !result.fromLlm && !result.fromTitle) {
       // 규칙 파서가 읽은 일정은 바로 등록하고, 칩에서 취소할 수 있게 한다
       final event = await _service.accept(result, noteId: id, row: row, settings: _settings);
       if (!mounted) return;
@@ -894,7 +1192,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
       _showChip(_ChipInfo(ScheduleChipKind.registered, result, row, event));
       _scheduleAutosave();
     } else {
-      // LLM만 찾은 일정이거나 자동 등록을 껐으면 물어본다
+      // LLM만 찾은 일정, 제목에서 날짜를 가져온 일정, 자동 등록을 끈 경우에는 물어본다
       _showChip(_ChipInfo(ScheduleChipKind.ask, result, row));
     }
   }
@@ -1425,7 +1723,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                     tooltip: '펜 굵기',
                     visualDensity: VisualDensity.compact,
                     icon: Icon(Icons.line_weight),
-                    onPressed: _cyclePenWidth,
+                    onPressed: _choosePenWidth,
                   ),
                   IconButton(
                     tooltip: _typing ? '키보드 입력 끄기 (펜으로 돌아가기)' : '키보드로 쓰기',
@@ -1464,6 +1762,24 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                     icon: Icon(_settings.penOnly ? Icons.edit : Icons.touch_app_outlined),
                     onPressed: () => setState(() => _settings.penOnly = !_settings.penOnly),
                   ),
+                  PopupMenuButton<String>(
+                    tooltip: '더 보기',
+                    icon: Icon(Icons.more_vert),
+                    onSelected: (String v) {
+                      if (v == 'paper') _choosePaper();
+                      if (v == 'clear') _clearAll();
+                    },
+                    itemBuilder: (BuildContext ctx) => <PopupMenuEntry<String>>[
+                      PopupMenuItem<String>(
+                        value: 'paper',
+                        child: ListTile(leading: Icon(Icons.description_outlined), title: Text('종이 모양'), dense: true),
+                      ),
+                      PopupMenuItem<String>(
+                        value: 'clear',
+                        child: ListTile(leading: Icon(Icons.delete_sweep_outlined), title: Text('전체 지우기'), dense: true),
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -1485,51 +1801,72 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
               // 줄여도 펜의 좌표는 Flutter가 종이 기준으로 바꿔 주므로, 필기와 지우개는 그대로 동작한다.
               final pageWidth = _pageWidthFor(c.maxWidth);
               _canvasWidth = pageWidth;
-              _viewScale = c.maxWidth / pageWidth;
+              _viewScale = c.maxWidth * _zoom / pageWidth;
               return Stack(
+                key: _viewportKey,
                 children: [
                   Positioned.fill(
+                    // 세로 스크롤 안에 가로 스크롤을 넣는다(확대했을 때만 좌우로 움직인다).
+                    // 둘 다 손가락이 직접 밀지 않고, 캔버스가 알려 주는 만큼 코드로 옮긴다.
                     child: SingleChildScrollView(
                       controller: _scroll,
                       physics: NeverScrollableScrollPhysics(),
-                      child: SizedBox(
-                        width: c.maxWidth,
-                        height: rowCount * _note.rowHeight * _viewScale,
-                        child: FittedBox(
-                          fit: BoxFit.fitWidth,
-                          alignment: Alignment.topLeft,
-                          child: SizedBox(
-                        width: pageWidth,
-                        height: rowCount * _note.rowHeight,
-                        child: Stack(
-                          children: [
-                            Positioned.fill(
-                              child: InkCanvas(
-                          strokes: _note.strokes,
-                          revision: _revision,
-                          rowHeight: _note.rowHeight,
-                          rowCount: rowCount,
-                          activeTop: _bandOf(_activeRow)?.$1,
-                          activeBottom: _bandOf(_activeRow)?.$2,
-                          penColor: _highlighter ? _highlighterColor : _penColor,
-                          penWidth: _highlighter ? _highlighterWidth : _penWidth,
-                          eraser: _eraser,
-                          eraserRadius: _eraserRadius,
-                          penOnly: _settings.penOnly,
-                          onStrokeEnd: _onStrokeEnd,
-                          onErase: _onErase,
-                          onScrollBy: _scrollBy,
-                          onStylusSeen: _onStylusSeen,
+                      child: SingleChildScrollView(
+                        controller: _hScroll,
+                        scrollDirection: Axis.horizontal,
+                        physics: NeverScrollableScrollPhysics(),
+                        child: SizedBox(
+                          width: c.maxWidth * _zoom,
+                          height: rowCount * _note.rowHeight * _viewScale,
+                          child: FittedBox(
+                            fit: BoxFit.fitWidth,
+                            alignment: Alignment.topLeft,
+                            child: SizedBox(
+                              width: pageWidth,
+                              height: rowCount * _note.rowHeight,
+                              child: Stack(
+                                children: [
+                                  Positioned.fill(
+                                    child: InkCanvas(
+                                      strokes: _note.strokes,
+                                      revision: _revision,
+                                      rowHeight: _note.rowHeight,
+                                      rowCount: rowCount,
+                                      paper: _note.paper,
+                                      activeTop: _bandOf(_activeRow)?.$1,
+                                      activeBottom: _bandOf(_activeRow)?.$2,
+                                      penColor: _highlighter ? _highlighterColor : _penColor,
+                                      penWidth: _highlighter ? _highlighterWidth : _penWidth,
+                                      eraser: _eraser,
+                                      eraserRadius: _eraserRadius,
+                                      penOnly: _settings.penOnly,
+                                      onStrokeEnd: _onStrokeEnd,
+                                      onErase: _onErase,
+                                      onScrollBy: _scrollBy,
+                                      onScrollXBy: _scrollXBy,
+                                      onPinch: _onPinch,
+                                      onStylusSeen: _onStylusSeen,
+                                    ),
+                                  ),
+                                  ..._buildTypedLayer(pageWidth),
+                                ],
                               ),
                             ),
-                            ..._buildTypedLayer(pageWidth),
-                          ],
-                        ),
                           ),
                         ),
                       ),
                     ),
                   ),
+                  if (_zoom > 1)
+                    Positioned(
+                      top: 8,
+                      right: 8,
+                      child: ActionChip(
+                        avatar: Icon(Icons.zoom_out_map, size: 16),
+                        label: Text('${(_zoom * 100).round()}% · 원래 크기'),
+                        onPressed: _resetZoom,
+                      ),
+                    ),
                   if (_typing && !_typeOpen)
                     Positioned(
                       top: 10,
@@ -1589,7 +1926,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     final rowH = _note.rowHeight;
     // 한 줄의 높이를 밑줄 간격과 똑같이 맞춘다(입력 칸에서도, 넣은 뒤에도 같은 자리에 보이게)
     final lineHeight = rowH / _typeFontSize;
-    final style = TextStyle(fontSize: _typeFontSize, height: lineHeight, color: kInk);
+    final style = TextStyle(fontSize: _typeFontSize, height: lineHeight, color: kNoteInk);
     final strut = StrutStyle(fontSize: _typeFontSize, height: lineHeight, forceStrutHeight: true);
     double leftOf(double x) => x > width - 60 ? width - 60 : x; // 화면이 좁아졌어도 밖으로 나가지 않게
     return <Widget>[
@@ -1632,7 +1969,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
           child: Container(
             padding: EdgeInsets.symmetric(horizontal: 6),
             decoration: BoxDecoration(
-              color: Color(0xCCEAF1FB), // 살짝 비쳐서 밑줄이 보인다
+              color: Color(AppColors.dark ? 0xCC26303F : 0xCCEAF1FB), // 살짝 비쳐서 밑줄이 보인다
               borderRadius: BorderRadius.circular(8),
               border: Border.all(color: kNavy, width: 1.2),
             ),
@@ -1653,6 +1990,32 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
             ),
           ),
         ),
+      // 이미 쓴 글을 고치는 중이면 그 덩어리를 한 번에 지우는 버튼을 입력 칸 위(자리가 없으면 아래)에 둔다
+      if (_typeOpen && _typeRows.isNotEmpty)
+        Positioned(
+          left: leftOf(_typeX) - 6,
+          top: _typeY >= 40 ? _typeY - 38 : _typeY + _typeLines * rowH + 4,
+          child: Material(
+            color: kCard,
+            elevation: 2,
+            borderRadius: BorderRadius.circular(18),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(18),
+              onTap: _deleteTypedBlock,
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.delete_outline, size: 16, color: kRed),
+                    SizedBox(width: 4),
+                    Text('이 글 지우기', style: TextStyle(fontSize: 13, color: kRed, fontWeight: FontWeight.w700)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
     ];
   }
 
@@ -1664,7 +2027,9 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     final when = hasTime ? '${fmtMd(d)} ${fmtTime(d)}' : fmtMd(d);
     final what = e?.title ?? (r.title.isEmpty ? '일정' : r.title);
     String? detail;
-    if (r.dateExpr.isNotEmpty) {
+    if (r.fromTitle) {
+      detail = r.dateExpr;
+    } else if (r.dateExpr.isNotEmpty) {
       detail = '"${r.dateExpr}"';
     } else if (r.fromLlm) {
       detail = 'AI가 찾음';

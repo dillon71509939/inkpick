@@ -1,5 +1,6 @@
 // 설정: 일정 찾기·줄 간격·캘린더, AI(LLM), 학기 주차, 인식 모델, 과목과 약어 사전, 통계
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../db/app_database.dart';
 import '../models/models.dart';
@@ -72,6 +73,7 @@ class _SettingsPageState extends State<SettingsPage> {
     String? hint,
     String? help,
     bool obscure = false,
+    bool pasteButton = false, // 복사해 둔 글을 한 번에 붙여 넣는 버튼
   }) async {
     final controller = TextEditingController(text: initial);
     final result = await showDialog<String>(
@@ -98,6 +100,16 @@ class _SettingsPageState extends State<SettingsPage> {
           ],
         ),
         actions: [
+          if (pasteButton)
+            TextButton.icon(
+              icon: Icon(Icons.content_paste, size: 18),
+              label: Text('붙여넣기'),
+              onPressed: () async {
+                final data = await Clipboard.getData(Clipboard.kTextPlain);
+                final text = (data?.text ?? '').trim();
+                if (text.isNotEmpty) controller.text = text;
+              },
+            ),
           TextButton(onPressed: () => Navigator.of(ctx).pop(), child: Text('취소')),
           FilledButton(onPressed: () => Navigator.of(ctx).pop(controller.text), child: Text('확인')),
         ],
@@ -108,12 +120,15 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _editApiKey() async {
     final v = await _askString(
-      title: 'Gemini API 키',
+      title: 'AI API 키',
       initial: _settings.llmApiKey,
       hint: '여기에 붙여넣기',
-      help: 'Google AI Studio에서 발급한 키를 넣습니다. 키는 이 기기에만 저장되며, 소스 코드나 깃허브에 올리지 마세요.'
+      help: 'Gemini 키(Google AI Studio, aistudio.google.com/apikey)나 Claude 키(console.anthropic.com) 가운데 하나를 넣습니다. '
+          '어느 쪽 키인지는 앱이 알아서 구분합니다.\n'
+          '발급 화면에서 키를 복사한 뒤 아래 "붙여넣기"를 누르세요. 키는 이 기기에만 저장되며, 다른 사람에게 보여 주거나 깃허브에 올리지 마세요.'
           '${_settings.hasBuiltInKey ? '\n비워 두면 앱에 포함된 키를 씁니다.' : ''}',
       obscure: true,
+      pasteButton: true,
     );
     if (v == null || !mounted) return;
     if (v.trim().isNotEmpty && !LlmService.looksLikeKey(v)) {
@@ -172,6 +187,71 @@ class _SettingsPageState extends State<SettingsPage> {
     if (mounted) setState(() {});
   }
 
+  /// 테마 색: 버튼·강조 글자·선택 표시에 쓰는 색
+  Future<void> _chooseAccent() async {
+    final picked = await showModalBottomSheet<int>(
+      context: context,
+      showDragHandle: true,
+      builder: (BuildContext ctx) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(16, 0, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('테마 색', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+              SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 10,
+                children: [
+                  for (final c in kAccentChoices)
+                    InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () => Navigator.of(ctx).pop(c.$2),
+                      child: SizedBox(
+                        width: 60,
+                        child: Column(
+                          children: [
+                            Container(
+                              width: 42,
+                              height: 42,
+                              decoration: BoxDecoration(
+                                color: Color(c.$2),
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: appAccent.value == c.$2 ? Color(0xFFFFB300) : kRule,
+                                  width: appAccent.value == c.$2 ? 3.5 : 1,
+                                ),
+                              ),
+                              child: appAccent.value == c.$2 ? Icon(Icons.check, color: Colors.white, size: 20) : null,
+                            ),
+                            SizedBox(height: 4),
+                            Text(c.$1, style: TextStyle(fontSize: 12)),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    appAccent.value = picked;
+    await _db.setSetting('theme_accent', '$picked');
+    if (mounted) setState(() {});
+  }
+
+  String get _accentName {
+    for (final c in kAccentChoices) {
+      if (c.$2 == appAccent.value) return c.$1;
+    }
+    return kAccentChoices[0].$1;
+  }
+
   void _showTutorial() {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -185,10 +265,11 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _editModel() async {
     final v = await _askString(
-      title: '교정 모델',
+      title: '모델 이름',
       initial: _settings.llmModel,
       hint: LlmService.defaultModel,
-      help: 'Gemini API의 모델 이름입니다. 비워 두면 ${LlmService.defaultModel} 을 씁니다. 모델이 없어지면 다른 모델로 자동으로 바꿔 시도합니다.',
+      help: '보통은 바꿀 필요가 없습니다. 비워 두면 기본 모델을 씁니다(Gemini 키: ${LlmService.defaultModel}, Claude 키: ${LlmService.defaultClaudeModel}). '
+          '모델이 없어지면 다른 모델로 자동으로 바꿔 시도합니다.',
     );
     if (v == null || !mounted) return;
     setState(() {
@@ -488,6 +569,13 @@ class _SettingsPageState extends State<SettingsPage> {
             trailing: Icon(Icons.chevron_right),
             onTap: _chooseTheme,
           ),
+          ListTile(
+            leading: Icon(Icons.palette_outlined),
+            title: Text('테마 색'),
+            subtitle: Text(_accentName),
+            trailing: CircleAvatar(radius: 10, backgroundColor: kNavy),
+            onTap: _chooseAccent,
+          ),
           Divider(height: 32),
           _sectionTitle('계정과 동기화'),
           _buildSync(),
@@ -575,28 +663,21 @@ class _SettingsPageState extends State<SettingsPage> {
           _sectionTitle('AI (LLM)'),
           SwitchListTile(
             title: Text('AI 교정·일정 찾기·문서 정리'),
-            subtitle: Text('인식한 텍스트와 과목 목록이 Google 서버로 전송됩니다. 필기 획과 이미지는 보내지 않습니다. 인터넷이 없으면 인식 결과만 씁니다.'),
+            subtitle: Text('인식한 텍스트와 과목 목록이 AI 서비스(넣은 키에 따라 Google 또는 Anthropic)로 전송됩니다. 필기 획과 이미지는 보내지 않습니다. 인터넷이 없으면 인식 결과만 씁니다.'),
             isThreeLine: true,
             value: _settings.llmEnabled,
             onChanged: _toggleLlm,
           ),
           ListTile(
             leading: Icon(Icons.key_outlined),
-            title: Text('Gemini API 키'),
+            title: Text('AI API 키'),
             subtitle: Text(
               _settings.llmApiKey.trim().isNotEmpty
-                  ? '직접 넣은 키 사용 중'
-                  : (_settings.hasBuiltInKey ? '앱에 포함된 키 사용 중' : '입력 필요'),
+                  ? '직접 넣은 ${LlmService.providerName(_settings.llmApiKey)} 키 사용 중'
+                  : (_settings.hasBuiltInKey ? '앱에 포함된 키 사용 중' : '입력 필요 · Gemini 또는 Claude'),
             ),
             trailing: Icon(Icons.edit_outlined, size: 18),
             onTap: _editApiKey,
-          ),
-          ListTile(
-            leading: Icon(Icons.memory_outlined),
-            title: Text('모델'),
-            subtitle: Text(_settings.llmModel),
-            trailing: Icon(Icons.edit_outlined, size: 18),
-            onTap: _editModel,
           ),
           ListTile(
             leading: Icon(Icons.wifi_tethering),
@@ -606,6 +687,25 @@ class _SettingsPageState extends State<SettingsPage> {
                 ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
                 : Icon(Icons.play_arrow_outlined),
             onTap: _llmTesting ? null : _testLlm,
+          ),
+          // 모델 이름은 평소에 볼 일이 없으므로 접어 둔다
+          ExpansionTile(
+            leading: Icon(Icons.tune),
+            title: Text('고급'),
+            shape: Border(),
+            children: [
+              ListTile(
+                contentPadding: EdgeInsets.only(left: 72, right: 24),
+                title: Text('모델 이름'),
+                subtitle: Text(
+                  LlmService.isClaudeKey(_settings.effectiveLlmKey) && !_settings.llmModel.startsWith('claude')
+                      ? LlmService.defaultClaudeModel
+                      : _settings.llmModel,
+                ),
+                trailing: Icon(Icons.edit_outlined, size: 18),
+                onTap: _editModel,
+              ),
+            ],
           ),
           Divider(height: 32),
           _sectionTitle('학기'),
@@ -697,7 +797,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           ListTile(
             leading: Icon(Icons.info_outline),
-            title: Text('잉크픽 1.7.2'),
+            title: Text('잉크픽 1.8.0'),
             subtitle: Text('필기 인식: Google ML Kit(기기 안에서 처리)\nAI 교정·일정 찾기·문서 정리: Google Gemini API\n노트와 일정은 이 기기에만 저장됩니다'),
             isThreeLine: true,
           ),

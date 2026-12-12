@@ -57,6 +57,20 @@ class LlmService {
   /// 설정한 모델이 없어졌을 때(404) 차례로 시도할 모델
   static const List<String> fallbackModels = <String>['gemini-3.1-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.5-flash'];
 
+  /// Claude(Anthropic) 키를 넣었을 때 쓰는 모델과, 그 모델이 없을 때 차례로 시도할 모델
+  static const String defaultClaudeModel = 'claude-haiku-5-5';
+  static const List<String> claudeFallbackModels = <String>['claude-haiku-5-5', 'claude-sonnet-5-5'];
+
+  /// Claude API 주소. 단위 테스트에서 가짜 서버로 바꿔 끼울 수 있게 변수로 둔다.
+  static Uri claudeEndpoint = defaultClaudeEndpoint;
+  static final Uri defaultClaudeEndpoint = Uri.https('api.anthropic.com', '/v1/messages');
+
+  /// 키의 모양으로 어느 회사의 키인지 안다. Anthropic 키는 "sk-ant-"로 시작한다.
+  static bool isClaudeKey(String key) => key.trim().startsWith('sk-ant-');
+
+  /// 키에 맞는 서비스 이름(설정 화면에 보여 준다)
+  static String providerName(String key) => isClaudeKey(key) ? 'Claude' : 'Gemini';
+
   static const int _maxCandidates = 4;
 
   /// 요청을 보낼 주소. 단위 테스트에서 가짜 서버로 바꿔 끼울 수 있게 변수로 둔다.
@@ -469,6 +483,9 @@ class LlmService {
       lastError = keyFormatError;
       return null;
     }
+    if (isClaudeKey(key)) {
+      return _generateClaude(key: key, model: model, system: system, user: user, timeout: timeout);
+    }
     final requested = model.trim().isEmpty ? defaultModel : model.trim();
     final payload = jsonEncode({
       'systemInstruction': {
@@ -521,6 +538,79 @@ class LlmService {
     return null;
   }
 
+  // ---------------------------------------------------------------- Claude
+  /// Claude API 응답 전체(JSON 문자열)에서 모델이 낸 글만 꺼낸다.
+  static String? extractClaudeText(String body) {
+    Object? decoded;
+    try {
+      decoded = jsonDecode(body);
+    } catch (_) {
+      return null;
+    }
+    if (decoded is! Map) return null;
+    final content = decoded['content'];
+    if (content is! List) return null;
+    final b = StringBuffer();
+    for (final part in content) {
+      if (part is Map && part['type'] == 'text' && part['text'] is String) b.write(part['text'] as String);
+    }
+    final s = b.toString();
+    return s.isEmpty ? null : s;
+  }
+
+  /// Claude로 같은 일을 시킨다. 지시문과 입력은 Gemini와 똑같고, 요청과 응답의 모양만 다르다.
+  /// 설정의 모델 칸에 Gemini 모델 이름이 들어 있으면(기본값) Claude 기본 모델을 쓴다.
+  Future<String?> _generateClaude({
+    required String key,
+    required String model,
+    required String system,
+    required String user,
+    required Duration timeout,
+  }) async {
+    final requested = model.trim().startsWith('claude') ? model.trim() : defaultClaudeModel;
+    final models = <String>[];
+    for (final m in <String?>[_resolvedModel[requested], requested, ...claudeFallbackModels]) {
+      if (m != null && m.isNotEmpty && !models.contains(m)) models.add(m);
+    }
+    var index = 0;
+    var retried = false;
+    while (index < models.length) {
+      final payload = jsonEncode({
+        'model': models[index],
+        'max_tokens': 4096,
+        'temperature': 0,
+        'system': system,
+        'messages': [
+          {'role': 'user', 'content': user}
+        ],
+      });
+      final (status, body) = await _postOnce(key, models[index], payload, timeout, claude: true);
+      if (status == 200) {
+        final text = extractClaudeText(body);
+        if (text == null) {
+          lastError = '응답에 내용이 없습니다';
+          return null;
+        }
+        _resolvedModel[requested] = models[index];
+        lastError = null;
+        return text;
+      }
+      if (status == 404 && index + 1 < models.length) {
+        index++;
+        continue;
+      }
+      if ((status == 429 || status == 500 || status == 503 || status == 529) && !retried) {
+        retried = true;
+        await Future<void>.delayed(retryDelay);
+        continue;
+      }
+      lastError = status < 0 ? body : describeError(status, body);
+      return null;
+    }
+    lastError = '쓸 수 있는 모델을 찾지 못했습니다';
+    return null;
+  }
+
   static const String keyFormatError = 'API 키 형식이 올바르지 않습니다. 설정 > AI에서 키를 다시 넣어 주세요';
   static final RegExp _reKey = RegExp(r'^[A-Za-z0-9_.\-]{20,200}$');
 
@@ -529,13 +619,25 @@ class LlmService {
   static bool looksLikeKey(String key) => _reKey.hasMatch(key.trim());
 
   /// 요청 한 번. (상태 코드, 본문)을 돌려준다. 네트워크 오류는 음수 코드와 안내 문장으로 돌려준다.
-  Future<(int, String)> _postOnce(String key, String model, String payload, Duration timeout) async {
+  Future<(int, String)> _postOnce(
+    String key,
+    String model,
+    String payload,
+    Duration timeout, {
+    bool claude = false,
+  }) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
     try {
-      final uri = endpointFor(model);
+      final uri = claude ? claudeEndpoint : endpointFor(model);
       final request = await client.postUrl(uri).timeout(timeout);
       request.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
-      request.headers.set('x-goog-api-key', key); // 키는 주소가 아니라 헤더로 보낸다
+      // 키는 주소가 아니라 헤더로 보낸다
+      if (claude) {
+        request.headers.set('x-api-key', key);
+        request.headers.set('anthropic-version', '2023-06-01');
+      } else {
+        request.headers.set('x-goog-api-key', key);
+      }
       final bytes = utf8.encode(payload);
       request.contentLength = bytes.length;
       request.add(bytes);

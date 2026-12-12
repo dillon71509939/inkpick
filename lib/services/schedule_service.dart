@@ -96,12 +96,15 @@ class ScheduleService {
     final out = <(int, ParseResult)>[];
     final seen = <String>{};
     final before = <ParseResult>[]; // 앞줄들의 해석(가까운 줄이 먼저). 날짜를 이어받는 데 쓴다
+    final titleResult = note.title.trim().isEmpty ? null : p.parse(note.title.trim());
     for (final row in note.sortedRows) {
       final text = note.lines[row]!.text;
       if (text.trim().isEmpty) continue;
       final known = decided?[row];
-      final r = ((known != null && known.isSuggestible) ? known : p.parse(text)).inheritDate(before);
+      var r = ((known != null && known.isSuggestible) ? known : p.parse(text)).inheritDate(before);
       before.insert(0, r);
+      // 날짜가 없는 일정 줄은 제목의 날짜를 쓴다(제목을 나중에 붙인 경우도 저장할 때 여기서 잡힌다)
+      if (titleResult != null) r = r.withTitleDate(titleResult);
       if (registeredLines.contains(text.trim()) || registeredRows.contains(row)) continue;
       if (!r.isSuggestible) continue;
       final sig = r.signature;
@@ -123,6 +126,14 @@ class ScheduleService {
       if (text.isNotEmpty) before.insert(0, p.parse(text));
     }
     return r.inheritDate(before);
+  }
+
+  /// 날짜가 없는 일정 줄에 노트 제목의 날짜를 쓴다(제목에 날짜가 있을 때만).
+  Future<ParseResult> withTitleDate(Note note, ParseResult r) async {
+    final title = note.title.trim();
+    if (title.isEmpty || r.date != null || r.type == null) return r;
+    final p = await parser();
+    return r.withTitleDate(p.parse(title));
   }
 
   // ------------------------------------------------------------ 확인이 필요한 일정
@@ -302,6 +313,13 @@ class ScheduleService {
       n++;
     }
     return n;
+  }
+
+  /// 줄을 지워서 그 줄의 일정도 지울 때: 일정을 지우고, 그 줄에 "이미 물어봤다"는 기록도 지운다
+  /// (지운 것을 되돌리면 같은 일정을 다시 등록할 수 있어야 한다).
+  Future<void> removeForDeletedLine(ScheduleEvent e, {required int noteId, required int row}) async {
+    await remove(e);
+    await _db.forgetSuggestions(noteId, row);
   }
 
   Future<void> remove(ScheduleEvent e) async {

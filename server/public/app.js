@@ -334,10 +334,24 @@ function drawPaper() {
   ctx.fillRect(0, 0, width, height);
   ctx.strokeStyle = '#dde3ea';
   ctx.lineWidth = 1;
+  // 종이 모양(앱에서 고른다): 줄 / 모눈 / 무지
+  const kind = state.notes.get(state.current)?.paper || 'lined';
   ctx.beginPath();
-  for (let y = rowH; y < height; y += rowH) {
-    ctx.moveTo(0, y + 0.5);
-    ctx.lineTo(width, y + 0.5);
+  if (kind === 'lined') {
+    for (let y = rowH; y < height; y += rowH) {
+      ctx.moveTo(0, y + 0.5);
+      ctx.lineTo(width, y + 0.5);
+    }
+  } else if (kind === 'grid') {
+    const cell = rowH / 2;
+    for (let y = cell; y < height; y += cell) {
+      ctx.moveTo(0, y + 0.5);
+      ctx.lineTo(width, y + 0.5);
+    }
+    for (let x = cell; x < width; x += cell) {
+      ctx.moveTo(x + 0.5, 0);
+      ctx.lineTo(x + 0.5, height);
+    }
   }
   ctx.stroke();
   // 형광펜을 먼저(글씨 아래에), 그 위에 펜

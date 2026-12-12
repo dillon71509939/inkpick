@@ -1,4 +1,4 @@
-# 잉크픽 (InkPick) v1.7
+# 잉크픽 (InkPick) v1.8
 
 손으로 쓴 필기를 텍스트 문서로 바꾸고, 그 안의 일정을 찾아 캘린더와 플래너에 넣어 주는 필기 노트 앱.
 Flutter / Dart, Android 대상.
@@ -33,7 +33,7 @@ Flutter / Dart, Android 대상.
 4. **`run.bat`** — USB 디버깅을 켠 폰을 연결하고 실행하면 폰에서 앱이 뜬다.
 5. **`build_debug.bat`** — 폰을 연결하지 않고 디버그 APK를 만든다. 결과: `dist\inkpick-debug.apk` (팀원·태블릿 설치용)
 6. **`build_share.bat`** — 팀 공유용 APK를 만든다. **AI 키를 넣지 않고** 빌드한다. 결과: `dist\inkpick-v<버전>-nokey.apk` (노션 등에 올려도 되는 파일)
-7. **`build_apk.bat`** — 배포용 APK를 만든다. 결과: `dist\inkpick-1.7.0.apk`
+7. **`build_apk.bat`** — 배포용 APK를 만든다. 결과: `dist\inkpick-1.8.0.apk`
    - 이 파일을 폰으로 옮겨 누르면 설치된다("출처를 알 수 없는 앱" 허용 필요).
 
 ### AI 키를 넣는 두 가지 방법
