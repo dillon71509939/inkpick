@@ -21,15 +21,84 @@ input { border: 1px solid var(--rule); background: var(--card); border-radius: 8
 :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .error { color: var(--danger); min-height: 1.5em; }
 
-#login { max-width: 360px; margin: 18vh auto 0; padding: 0 16px; text-align: center; }
-#login h1 { font-size: 32px; margin: 0 0 8px; }
-#login p { color: var(--muted); }
-#google-button { display: flex; justify-content: center; min-height: 44px; margin: 24px 0 12px; }
-#dev-login { display: flex; gap: 8px; justify-content: center; }
+/* ---------- 로그인 전 소개 화면: 앱의 소개 화면과 같은 남색 바탕 ---------- */
+#login { min-height: 100%; background: #1f3864; color: #fff; padding: clamp(20px, 5vw, 56px) 16px 48px; overflow: auto; }
+.hero { max-width: 1080px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: clamp(24px, 5vw, 64px); align-items: center; }
+.brand { display: inline-flex; align-items: center; gap: 12px; }
+.brand .logo { width: 56px; height: 56px; flex: none; }
+.brand.small { gap: 8px; } .brand.small .logo { width: 26px; height: 26px; }
+.wordmark { font-size: 24px; font-weight: 800; letter-spacing: -0.3px; }
+#login h1 { font-size: clamp(30px, 5vw, 46px); line-height: 1.2; letter-spacing: -0.8px; margin: 28px 0 14px; text-wrap: balance; }
+.lead { color: #c9d6ee; font-size: 17px; line-height: 1.6; margin: 0 0 26px; max-width: 30em; }
+.fine { color: #9fb2d6; font-size: 13px; margin: 6px 0 0; }
+#login .error { color: #ffb4a8; }
+#google-button { display: flex; min-height: 44px; margin: 0 0 6px; }
+#dev-login { display: flex; gap: 8px; }
+#dev-login input, #dev-login button { color: #1a1a1a; background: #fff; }
+.demo { width: 100%; height: auto; display: block; filter: drop-shadow(0 18px 40px rgba(0, 0, 0, .28)); }
+.steps { max-width: 1080px; margin: clamp(32px, 6vw, 64px) auto 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.steps article { background: rgba(255, 255, 255, .07); border: 1px solid rgba(255, 255, 255, .1); border-radius: 18px; padding: 20px; }
+.steps svg { width: 48px; height: 48px; display: block; }
+.steps h2 { font-size: 17px; margin: 14px 0 6px; }
+.steps p { color: #c9d6ee; margin: 0; font-size: 14.5px; line-height: 1.6; }
+
+/* 움직임: 로고가 뿅 하고 나타난 뒤 펜 선이 그려지고 노란 줄이 뻗는다(앱의 로고 화면과 같은 순서) */
+.logo-ink { stroke-dasharray: 1; stroke-dashoffset: 0; }
+.logo-bar { transform-box: fill-box; transform-origin: left center; }
+.d-ink { stroke-dasharray: 1; }
+.d-pen { transform: translate(30px, 50px); }
+@media (prefers-reduced-motion: no-preference) {
+  .logo:not(.still) .logo-tile { transform-box: fill-box; transform-origin: center; animation: pop .7s cubic-bezier(.3, 1.6, .5, 1) both; }
+  .logo:not(.still) .logo-ink { animation: draw .7s .45s ease-out both; }
+  .logo:not(.still) .logo-bar { animation: grow .5s 1s cubic-bezier(.2, .9, .3, 1.2) both; }
+  .brand:hover .logo:not(.still) .logo-tile { animation: wiggle .5s ease; }
+  .wordmark { animation: rise .5s .25s both; }
+  #login h1 { animation: rise .6s .35s both; } .lead { animation: rise .6s .45s both; }
+  #google-button, .fine { animation: rise .6s .55s both; }
+  .demo { animation: rise .8s .3s both; }
+  .steps article { animation: rise .6s both; }
+  .steps article:nth-child(1) { animation-delay: .7s; } .steps article:nth-child(2) { animation-delay: .82s; } .steps article:nth-child(3) { animation-delay: .94s; }
+  /* 시연 그림: 7초마다 되풀이. 태블릿에 쓴다 → 신호가 건너간다 → 브라우저에 나타난다 → 글과 일정이 된다 */
+  .d-ink.a { animation: d-a 7s infinite; } .d-ink.a2 { animation: d-a2 7s infinite; }
+  .d-hl.a { transform-box: fill-box; transform-origin: left; animation: d-hla 7s infinite; }
+  .d-pen { animation: d-pen 7s infinite; }
+  .d-dot { animation: d-dot 7s infinite; }
+  .d-ink.b { animation: d-b 7s infinite; } .d-ink.b2 { animation: d-b2 7s infinite; }
+  .d-hl.b { transform-box: fill-box; transform-origin: left; animation: d-hlb 7s infinite; }
+  .d-chip { transform-box: fill-box; transform-origin: center; animation: d-chip 7s infinite; }
+  .d-event { transform-box: fill-box; transform-origin: center; animation: d-event 7s infinite; }
+  .s-draw { stroke-dasharray: 1; animation: s-draw 3.2s infinite; }
+  .s-pop { transform-box: fill-box; transform-origin: center; animation: s-pop 3.2s infinite; }
+  .s-slide { animation: s-slide 3.2s infinite; }
+}
+@keyframes pop { from { transform: scale(.2) rotate(-18deg); opacity: 0; } 60% { opacity: 1; } to { transform: none; } }
+@keyframes wiggle { 30% { transform: rotate(-8deg) scale(1.06); } 60% { transform: rotate(6deg) scale(1.06); } }
+@keyframes draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+@keyframes d-a { 0%, 4% { stroke-dashoffset: 1; } 18%, 92% { stroke-dashoffset: 0; opacity: 1; } 98%, 100% { stroke-dashoffset: 0; opacity: 0; } }
+@keyframes d-a2 { 0%, 20% { stroke-dashoffset: 1; } 32%, 92% { stroke-dashoffset: 0; opacity: 1; } 98%, 100% { stroke-dashoffset: 0; opacity: 0; } }
+@keyframes d-hla { 0%, 33% { transform: scaleX(0); } 39%, 92% { transform: scaleX(1); opacity: .45; } 98%, 100% { opacity: 0; } }
+@keyframes d-pen { 0%, 4% { transform: translate(30px, 50px); opacity: 1; } 18% { transform: translate(112px, 50px); } 20% { transform: translate(32px, 92px); } 32% { transform: translate(116px, 90px); opacity: 1; } 38%, 100% { transform: translate(150px, 70px); opacity: 0; } }
+@keyframes d-dot { 0%, 34% { transform: translateX(0); opacity: 0; } 37% { opacity: 1; } 46% { transform: translateX(92px); opacity: 1; } 49%, 100% { transform: translateX(92px); opacity: 0; } }
+@keyframes d-b { 0%, 46% { stroke-dashoffset: 1; } 54%, 92% { stroke-dashoffset: 0; opacity: 1; } 98%, 100% { stroke-dashoffset: 0; opacity: 0; } }
+@keyframes d-b2 { 0%, 52% { stroke-dashoffset: 1; } 60%, 92% { stroke-dashoffset: 0; opacity: 1; } 98%, 100% { stroke-dashoffset: 0; opacity: 0; } }
+@keyframes d-hlb { 0%, 59% { transform: scaleX(0); } 64%, 92% { transform: scaleX(1); opacity: .45; } 98%, 100% { opacity: 0; } }
+@keyframes d-chip { 0%, 66% { opacity: 0; transform: scale(.7); } 71% { opacity: 1; transform: scale(1.06); } 74%, 92% { opacity: 1; transform: none; } 98%, 100% { opacity: 0; } }
+@keyframes d-event { 0%, 75% { opacity: 0; transform: scale(.7); } 80% { opacity: 1; transform: scale(1.06); } 83%, 92% { opacity: 1; transform: none; } 98%, 100% { opacity: 0; } }
+@keyframes s-draw { 0%, 10% { stroke-dashoffset: 1; } 55%, 100% { stroke-dashoffset: 0; } }
+@keyframes s-pop { 0%, 30% { transform: scale(0); } 45% { transform: scale(1.35); } 55%, 100% { transform: scale(1); } }
+@keyframes s-slide { 0%, 15% { transform: translateX(-7px); } 50%, 65% { transform: translateX(10px); } 100% { transform: translateX(-7px); } }
+@media (max-width: 820px) {
+  .hero { grid-template-columns: 1fr; }
+  .demo { max-width: 440px; margin: 0 auto; }
+  .steps { grid-template-columns: 1fr; }
+}
 
 #app { display: grid; grid-template-columns: 280px 1fr; height: 100%; }
 #side { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-right: 1px solid var(--rule); min-height: 0; }
 #side header, #side footer { display: flex; justify-content: space-between; align-items: center; }
+#side header strong { font-size: 16px; }
 #sync-state { font-size: 12px; color: var(--muted); }
 #sync-state[data-state="ok"]::before { content: "● "; color: #2e9e6b; }
 #sync-state[data-state="off"]::before { content: "● "; color: var(--danger); }

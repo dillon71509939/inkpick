@@ -4,26 +4,104 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>잉크픽</title>
+<meta name="description" content="손으로 쓰면 문서와 일정이 됩니다. 앱에서 쓴 필기를 웹에서 그대로 보고 고칩니다.">
+<meta name="theme-color" content="#1f3864">
+<link rel="icon" type="image/svg+xml" href="icon.svg">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<!-- 로그인 전 -->
+<!-- 로그인 전: 소개 화면. 그림은 전부 SVG와 CSS로 그린다(GIF 파일 없음: 가볍고 어떤 화면에서도 선명하다) -->
 <main id="login" hidden>
-  <h1>잉크픽</h1>
-  <p>앱에서 쓴 필기를 여기서 그대로 보고 고칠 수 있습니다.</p>
-  <div id="google-button"></div>
-  <form id="dev-login" hidden>
-    <input id="dev-name" value="dev" aria-label="개발용 이름">
-    <button>개발용 로그인</button>
-  </form>
-  <p id="login-error" class="error" role="alert"></p>
+  <section class="hero">
+    <div class="hero-text">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 52 52" aria-hidden="true">
+      <rect class="logo-tile" width="52" height="52" rx="14" fill="#2b4a80"/>
+      <g transform="translate(8.84 8.84) scale(1.0094)">
+        <rect class="logo-bar" x="5" y="17" width="19" height="7" rx="3.5" fill="#ffc43d"/>
+        <path class="logo-ink" pathLength="1" d="M6 11C9 6 11 16 14 11C17 6 19 15 22 10C25 5 26 13 28 10" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>
+      </g>
+    </svg>
+        <span class="wordmark">잉크픽</span>
+      </div>
+      <h1>손으로 쓰면<br>문서와 일정이 됩니다</h1>
+      <p class="lead">앱에서 쓴 필기가 여기에 그대로 나타납니다. 웹에서 고치면 앱에도 바로 반영됩니다.</p>
+      <div id="google-button"></div>
+      <form id="dev-login" hidden>
+        <input id="dev-name" value="dev" aria-label="개발용 이름">
+        <button>개발용 로그인</button>
+      </form>
+      <p id="login-error" class="error" role="alert"></p>
+      <p class="fine">구글 계정으로 바로 시작합니다. 비밀번호를 따로 만들지 않습니다.</p>
+    </div>
+
+    <!-- 태블릿에서 쓴 글씨가 브라우저에 나타나는 모습 -->
+    <svg class="demo" viewBox="0 0 520 330" role="img" aria-label="태블릿에서 쓴 필기가 웹 화면에 그대로 나타나는 그림">
+      <!-- 태블릿 -->
+      <g transform="translate(14 46)">
+        <rect width="190" height="250" rx="18" fill="#0f1c33"/>
+        <rect x="9" y="9" width="172" height="232" rx="10" fill="#fcfcf8"/>
+        <g stroke="#dde3ea" stroke-width="1"><path d="M9 62h172M9 106h172M9 150h172M9 194h172"/></g>
+        <rect class="d-hl a" x="30" y="76" width="118" height="20" rx="4" fill="#ffe100" opacity=".45"/>
+        <path class="d-ink a" pathLength="1" d="M30 50c8-16 14 12 22 0s14 10 22-2 12 12 20 0 10 8 18 2" fill="none" stroke="#1a1a1a" stroke-width="3" stroke-linecap="round"/>
+        <path class="d-ink a2" pathLength="1" d="M32 92c10-14 12 8 20-2s10 8 18 0 12 6 20-2 14 8 26 0" fill="none" stroke="#1a1a1a" stroke-width="3" stroke-linecap="round"/>
+        <g class="d-pen"><path d="M0 0l10-26 8 3-10 26z" fill="#ffc43d"/><path d="M0 0l2.6-6.6 5.2 2z" fill="#1a1a1a"/></g>
+      </g>
+      <!-- 가운데: 오가는 신호 -->
+      <path d="M214 170h92" stroke="#6f8cc0" stroke-width="2" stroke-dasharray="3 7" stroke-linecap="round"/>
+      <circle class="d-dot" cx="214" cy="170" r="6" fill="#ffc43d"/>
+      <!-- 브라우저 -->
+      <g transform="translate(316 22)">
+        <rect width="190" height="286" rx="12" fill="#0f1c33"/>
+        <circle cx="16" cy="14" r="3.5" fill="#6f8cc0"/><circle cx="28" cy="14" r="3.5" fill="#6f8cc0"/><circle cx="40" cy="14" r="3.5" fill="#6f8cc0"/>
+        <rect x="8" y="28" width="174" height="250" rx="6" fill="#fcfcf8"/>
+        <g stroke="#dde3ea" stroke-width="1"><path d="M8 80h174M8 124h174M8 168h174"/></g>
+        <rect class="d-hl b" x="28" y="94" width="118" height="20" rx="4" fill="#ffe100" opacity=".45"/>
+        <path class="d-ink b" pathLength="1" d="M28 68c8-16 14 12 22 0s14 10 22-2 12 12 20 0 10 8 18 2" fill="none" stroke="#1a1a1a" stroke-width="3" stroke-linecap="round"/>
+        <path class="d-ink b2" pathLength="1" d="M30 110c10-14 12 8 20-2s10 8 18 0 12 6 20-2 14 8 26 0" fill="none" stroke="#1a1a1a" stroke-width="3" stroke-linecap="round"/>
+        <!-- 인식된 글과 일정 -->
+        <g class="d-chip">
+          <rect x="20" y="186" width="150" height="34" rx="9" fill="#eef2f8"/>
+          <text x="32" y="208" font-size="14" font-weight="700" fill="#1a1a1a">담주 수 데구 과제</text>
+        </g>
+        <g class="d-event">
+          <rect x="20" y="230" width="150" height="34" rx="9" fill="#2e9e6b"/>
+          <text x="32" y="252" font-size="13" font-weight="700" fill="#fff">일정을 등록했습니다</text>
+        </g>
+      </g>
+    </svg>
+  </section>
+
+  <section class="steps" aria-label="잉크픽이 하는 일">
+    <article>
+      <svg viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="13" fill="#2b4a80"/><path class="s-draw" pathLength="1" d="M11 30c5-12 8 6 13-3s8 5 13-5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>
+      <h2>평소처럼 손으로 쓰세요</h2>
+      <p>글씨가 반듯하지 않아도 됩니다. 잘못 읽힌 글자는 AI가 앞뒤 문맥을 보고 고칩니다.</p>
+    </article>
+    <article>
+      <svg viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="13" fill="#2b4a80"/><rect x="11" y="13" width="26" height="24" rx="5" fill="none" stroke="#fff" stroke-width="2.6"/><path d="M11 21h26" stroke="#fff" stroke-width="2.6"/><circle class="s-pop" cx="29" cy="29" r="4" fill="#ffc43d"/></svg>
+      <h2>일정은 알아서 챙깁니다</h2>
+      <p>필기에 과제, 시험, 휴강이 나오면 플래너와 캘린더에 넣어 줍니다.</p>
+    </article>
+    <article>
+      <svg viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="13" fill="#2b4a80"/><rect x="9" y="13" width="14" height="22" rx="3.5" fill="none" stroke="#fff" stroke-width="2.6"/><rect x="27" y="16" width="13" height="16" rx="2.5" fill="none" stroke="#fff" stroke-width="2.6"/><circle class="s-slide" cx="23" cy="24" r="3" fill="#ffc43d"/></svg>
+      <h2>앱과 웹이 같은 노트를 봅니다</h2>
+      <p>태블릿에서 쓰고 PC에서 이어 씁니다. 한쪽에서 고치면 다른 쪽에 바로 나타납니다.</p>
+    </article>
+  </section>
 </main>
 
 <!-- 로그인 후 -->
 <div id="app" hidden>
   <aside id="side">
     <header>
-      <strong>잉크픽</strong>
+      <span class="brand small"><svg class="logo still" viewBox="0 0 52 52" aria-hidden="true">
+      <rect class="logo-tile" width="52" height="52" rx="14" fill="#2b4a80"/>
+      <g transform="translate(8.84 8.84) scale(1.0094)">
+        <rect class="logo-bar" x="5" y="17" width="19" height="7" rx="3.5" fill="#ffc43d"/>
+        <path class="logo-ink" pathLength="1" d="M6 11C9 6 11 16 14 11C17 6 19 15 22 10C25 5 26 13 28 10" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>
+      </g>
+    </svg><strong>잉크픽</strong></span>
       <span id="sync-state" title="서버와의 연결 상태">연결 중</span>
     </header>
     <button id="new-note" class="primary">새 노트</button>
