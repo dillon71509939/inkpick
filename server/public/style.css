@@ -31,6 +31,7 @@ input { border: 1px solid var(--rule); background: var(--card); border-radius: 8
 #login h1 { font-size: clamp(30px, 5vw, 46px); line-height: 1.2; letter-spacing: -0.8px; margin: 28px 0 14px; text-wrap: balance; }
 .lead { color: #c9d6ee; font-size: 17px; line-height: 1.6; margin: 0 0 26px; max-width: 30em; }
 .fine { color: #9fb2d6; font-size: 13px; margin: 6px 0 0; }
+.fine a { color: #c9d6ee; }
 #login .error { color: #ffb4a8; }
 #google-button { display: flex; min-height: 44px; margin: 0 0 6px; }
 #dev-login { display: flex; gap: 8px; }

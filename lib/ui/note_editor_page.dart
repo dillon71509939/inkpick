@@ -111,7 +111,23 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   int? _lastEndMs; // 마지막 획이 끝난 시각
   double? _lastEndX; // 마지막 획이 끝난 x좌표
   int _recognizing = 0;
-  double _canvasWidth = 360;
+  double _canvasWidth = 360; // 종이의 너비(필기 좌표 기준). 화면보다 넓을 수 있다
+  double _viewScale = 1; // 종이를 화면 너비에 맞추려고 줄인 비율(1이면 그대로)
+
+  /// 종이의 너비. 보통은 화면 너비지만, 더 넓은 화면(태블릿, 웹)에서 쓴 필기가 있으면 그 필기가 다 들어가는 너비다.
+  /// 그러면 좁은 화면에서는 종이 전체를 줄여서 보여 준다(오른쪽이 잘리지 않게).
+  double _pageWidthFor(double viewWidth) {
+    var right = 0.0;
+    for (final s in _note.strokes) {
+      if (s.points.isNotEmpty && s.maxX > right) right = s.maxX;
+    }
+    for (final l in _note.lines.values) {
+      final x = l.x;
+      if (x != null && x + 60 > right) right = x + 60;
+    }
+    final need = right + 24; // 오른쪽에 조금 여백을 둔다
+    return need > viewWidth ? need : viewWidth;
+  }
   int _penColor = kPenColors[0];
   bool _highlighter = false; // 형광펜으로 긋는 중인가
   int _highlighterColor = kHighlighterColors[0];
@@ -392,7 +408,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     setState(() => _typeLines = lines);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scroll.hasClients || !_typeOpen) return;
-      final bottom = _typeY + (_typeLines + 1) * _note.rowHeight;
+      final bottom = (_typeY + (_typeLines + 1) * _note.rowHeight) * _viewScale;
       final visible = _scroll.offset + _scroll.position.viewportDimension;
       if (bottom > visible) _scrollBy(bottom - visible);
     });
@@ -1465,7 +1481,11 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
         Expanded(
           child: LayoutBuilder(
             builder: (BuildContext ctx, BoxConstraints c) {
-              _canvasWidth = c.maxWidth;
+              // 종이가 화면보다 넓으면(넓은 화면에서 쓴 노트) 화면 너비에 맞게 줄여서 보여 준다.
+              // 줄여도 펜의 좌표는 Flutter가 종이 기준으로 바꿔 주므로, 필기와 지우개는 그대로 동작한다.
+              final pageWidth = _pageWidthFor(c.maxWidth);
+              _canvasWidth = pageWidth;
+              _viewScale = c.maxWidth / pageWidth;
               return Stack(
                 children: [
                   Positioned.fill(
@@ -1474,6 +1494,12 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                       physics: NeverScrollableScrollPhysics(),
                       child: SizedBox(
                         width: c.maxWidth,
+                        height: rowCount * _note.rowHeight * _viewScale,
+                        child: FittedBox(
+                          fit: BoxFit.fitWidth,
+                          alignment: Alignment.topLeft,
+                          child: SizedBox(
+                        width: pageWidth,
                         height: rowCount * _note.rowHeight,
                         child: Stack(
                           children: [
@@ -1496,8 +1522,10 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                           onStylusSeen: _onStylusSeen,
                               ),
                             ),
-                            ..._buildTypedLayer(c.maxWidth),
+                            ..._buildTypedLayer(pageWidth),
                           ],
+                        ),
+                          ),
                         ),
                       ),
                     ),
