@@ -22,7 +22,9 @@ services:
       - default               # 이 프로젝트의 내부망
       - edge                  # 터널과 같이 쓰는 공용망
     labels:
-      - com.centurylinklabs.watchtower.enable=true   # Watchtower가 새 이미지를 받아 다시 켠다
+      # edge-tunnel 프로젝트의 Watchtower가 새 이미지를 받아 다시 켠다(5분마다 확인)
+      - com.centurylinklabs.watchtower.enable=true
+      - com.centurylinklabs.watchtower.scope=edge    # 그 Watchtower의 담당 범위와 같아야 한다
 
 networks:
   edge:
