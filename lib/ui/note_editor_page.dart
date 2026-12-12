@@ -20,6 +20,7 @@ import '../services/app_settings.dart';
 import '../services/llm_service.dart';
 import '../services/schedule_decider.dart';
 import '../services/schedule_service.dart';
+import '../services/sync_service.dart';
 import '../util/dates.dart';
 import '../util/doc_structure.dart';
 import '../util/folder_rules.dart';
@@ -103,6 +104,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   final List<_Edit> _undoStack = <_Edit>[];
   final List<_Edit> _redoStack = <_Edit>[];
   final Set<int> _dirtyRows = <int>{}; // 획이 바뀌어 다시 인식해야 하는 줄
+  final Set<String> _seenStrokes = <String>{}; // 이 화면이 알고 있는 획(다른 기기에서 온 새 획을 가려내려고)
   final Map<int, int> _rowVersion = <int, int>{}; // 줄마다 획이 바뀐 횟수(늦게 온 결과 버리기용)
   int _revision = 0; // 획 목록이 바뀐 횟수(캔버스가 다시 그릴지 판단)
   int? _activeRow;
@@ -146,6 +148,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   void initState() {
     super.initState();
     _note = widget.note;
+    // 동기화에게 "이 노트가 화면에 열려 있다"고 알린다. 웹이나 다른 기기에서 고치면 이 화면의 노트에 바로 반영된다
+    SyncService.instance.attach(_note, _onRemoteChange);
     _docView = widget.startInTextView;
     _typeController.addListener(_onTypeChanged);
     _init();
@@ -183,6 +187,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     for (final s in _note.strokes) {
       final row = _rowOf(s);
       if (row >= 0 && !_note.lines.containsKey(row)) _dirtyRows.add(row);
+      _seenStrokes.add(s.id);
     }
     // 이 노트에서 이미 등록한 일정을 줄 번호에 연결해 둔다(같은 줄을 고치면 그 일정을 고치기 위해)
     final id = _note.id;
@@ -211,6 +216,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
 
   @override
   void dispose() {
+    SyncService.instance.detach(_note);
     _idleTimer?.cancel();
     _chipTimer?.cancel();
     _saveTimer?.cancel();
@@ -218,6 +224,19 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     _typeController.dispose();
     _typeFocus.dispose();
     super.dispose();
+  }
+
+  /// 웹이나 다른 기기에서 이 노트를 고쳤을 때 동기화가 부른다(노트 내용은 이미 바뀌어 있다).
+  /// 새로 들어온 손글씨는 이 기기가 인식해서 글로 바꾼다(인식기는 앱에만 있다).
+  void _onRemoteChange() {
+    if (!mounted || _closing) return;
+    for (final s in _note.strokes) {
+      if (!_seenStrokes.add(s.id)) continue; // 이미 알던 획
+      final row = _rowOf(s);
+      if (row >= 0 && !s.isHighlighter) _dirtyRows.add(row);
+    }
+    setState(() {});
+    if (_dirtyRows.isNotEmpty) _restartIdle();
   }
 
   // ------------------------------------------------------------ 줄 계산
@@ -472,6 +491,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
       }
       for (final s in toAdd) {
         _note.strokes.add(s);
+        _seenStrokes.add(s.id);
         _touchRow(_rowOf(s));
       }
       _revision++;

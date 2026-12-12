@@ -5,6 +5,7 @@ import '../db/app_database.dart';
 import '../models/models.dart';
 import '../services/app_settings.dart';
 import '../services/schedule_service.dart';
+import '../services/sync_service.dart';
 import '../util/dates.dart';
 import '../util/folder_rules.dart';
 import 'note_editor_page.dart';
@@ -55,6 +56,18 @@ class _HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     _load();
+    // 웹이나 다른 기기에서 고친 것이 들어오면 목록을 다시 읽는다
+    SyncService.instance.revision.addListener(_onSynced);
+  }
+
+  @override
+  void dispose() {
+    SyncService.instance.revision.removeListener(_onSynced);
+    super.dispose();
+  }
+
+  void _onSynced() {
+    if (mounted) _load();
   }
 
   Future<void> _load() async {

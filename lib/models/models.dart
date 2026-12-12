@@ -1,5 +1,28 @@
 // 잉크픽 데이터 모델. 순수 Dart(Flutter 의존 없음)라서 파서·테스트에서 그대로 쓴다.
 import 'dart:convert';
+import 'dart:math';
+
+final Random _random = Random.secure();
+
+/// 기기끼리 겹치지 않는 고유 id(32자리 16진수). 노트·획·폴더가 서버와 다른 기기에서도 같은 것으로 알아보이게 한다.
+String newUid() {
+  final b = StringBuffer();
+  for (var i = 0; i < 16; i++) {
+    b.write(_random.nextInt(256).toRadixString(16).padLeft(2, '0'));
+  }
+  return b.toString();
+}
+
+/// 글자열의 지문(FNV-1a, 두 번 돌려 16자리). 내용이 같으면 언제 어디서 계산해도 같은 값이 나온다.
+String fingerprint(String text) {
+  var a = 0x811c9dc5;
+  var c = 0x01000193 ^ 0x5bd1e995;
+  for (final u in text.codeUnits) {
+    a = ((a ^ u) * 0x01000193) & 0xFFFFFFFF;
+    c = ((c ^ (u + 0x9e)) * 0x01000193) & 0xFFFFFFFF;
+  }
+  return a.toRadixString(16).padLeft(8, '0') + c.toRadixString(16).padLeft(8, '0');
+}
 
 /// 펜이 지나간 점 하나. t는 1970년 기준 밀리초(ML Kit이 획의 속도·순서를 쓰기 때문에 필요).
 class InkPoint {
@@ -19,7 +42,10 @@ class InkStroke {
   /// null이면 [rowFor]로 계산한다(예전 버전에서 저장한 노트).
   int? row;
 
-  InkStroke(this.points, {this.color = 0xFF1A1A1A, this.width = 3.0, this.row});
+  /// 이 획의 고유 id. 동기화할 때 "어느 획이 생겼고 지워졌나"를 이것으로 구분한다.
+  final String id;
+
+  InkStroke(this.points, {this.color = 0xFF1A1A1A, this.width = 3.0, this.row, String? id}) : id = id ?? newUid();
 
   /// 형광펜으로 그은 획인가. 형광펜은 색이 반투명하다(ARGB의 A가 255보다 작다).
   /// 형광펜 획은 글씨로 인식하지 않고, 그릴 때는 펜 글씨 아래에 깐다.
@@ -33,7 +59,10 @@ class InkStroke {
 
   /// 저장용: {"c":색, "w":굵기, "p":[[x,y,t], ...]}
   /// 저장 크기를 줄이려고 좌표는 소수 첫째 자리까지, 시각은 첫 점 기준 경과(ms)로 적는다.
-  Map<String, dynamic> toJson() {
+  Map<String, dynamic> toJson() => {'i': id, ...toData()};
+
+  /// 동기화용 내용(id는 뺀다. id는 레코드의 이름으로 따로 간다).
+  Map<String, dynamic> toData() {
     final t0 = points.isEmpty ? 0 : points.first.t;
     return {
       'c': color,
@@ -56,6 +85,8 @@ class InkStroke {
     }
     return InkStroke(
       pts,
+      // 예전 버전에서 저장한 획에는 id가 없다. 내용에서 만들어 내면 다시 읽어도 같은 id가 된다
+      id: (j['i'] as String?) ?? 's${fingerprint(jsonEncode(<Object?>[j['c'], j['w'], j['t0'], raw]))}',
       color: (j['c'] as num?)?.toInt() ?? 0xFF1A1A1A,
       width: (j['w'] as num?)?.toDouble() ?? 3.0,
       row: (j['r'] as num?)?.toInt(),
@@ -103,7 +134,8 @@ class NoteLine {
 }
 
 class Note {
-  int? id;
+  int? id; // 이 기기의 DB에서 쓰는 번호
+  String uid; // 기기와 서버가 같이 쓰는 고유 id
   String title;
   List<InkStroke> strokes;
   Map<int, NoteLine> lines; // 줄 번호 → 변환 텍스트
@@ -118,6 +150,7 @@ class Note {
 
   Note({
     this.id,
+    String? uid,
     this.title = '',
     this.doc = '',
     this.summary = '',
@@ -129,7 +162,8 @@ class Note {
     this.rowHeight = 64,
     DateTime? createdAt,
     DateTime? updatedAt,
-  })  : strokes = strokes ?? <InkStroke>[],
+  })  : uid = uid ?? newUid(),
+        strokes = strokes ?? <InkStroke>[],
         lines = lines ?? <int, NoteLine>{},
         createdAt = createdAt ?? DateTime.now(),
         updatedAt = updatedAt ?? DateTime.now();
@@ -157,6 +191,7 @@ class Note {
 
   Map<String, dynamic> toRow() => {
         'id': id,
+        'uid': uid,
         'title': title,
         'strokes': jsonEncode([for (final s in strokes) s.toJson()]),
         'lines': jsonEncode({
@@ -201,6 +236,7 @@ class Note {
     });
     return Note(
       id: r['id'] as int?,
+      uid: r['uid'] as String?,
       title: (r['title'] as String?) ?? '',
       strokes: strokes,
       lines: lines,
@@ -218,16 +254,20 @@ class Note {
 
 class Subject {
   int? id;
+  String uid; // 기기와 서버가 같이 쓰는 고유 id
   String name;
   List<String> aliases;
   int color; // ARGB
-  Subject({this.id, required this.name, List<String>? aliases, this.color = 0xFF2E75B6})
-      : aliases = aliases ?? <String>[];
+  Subject({this.id, String? uid, required this.name, List<String>? aliases, this.color = 0xFF2E75B6})
+      : uid = uid ?? newUid(),
+        aliases = aliases ?? <String>[];
 
-  Map<String, dynamic> toRow() => {'id': id, 'name': name, 'aliases': jsonEncode(aliases), 'color': color};
+  Map<String, dynamic> toRow() =>
+      {'id': id, 'uid': uid, 'name': name, 'aliases': jsonEncode(aliases), 'color': color};
 
   factory Subject.fromRow(Map<String, dynamic> r) => Subject(
         id: r['id'] as int?,
+        uid: r['uid'] as String?,
         name: r['name'] as String,
         aliases: [
           for (final a in jsonDecode((r['aliases'] as String?) ?? '[]') as List) a as String

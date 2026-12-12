@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 
 import '../db/app_database.dart';
 import '../models/models.dart';
+import '../services/sync_service.dart';
 import '../util/dates.dart';
 import '../util/folder_rules.dart';
 import '../util/note_sort.dart';
@@ -58,10 +59,17 @@ class _NotesPageState extends State<NotesPage> {
     super.initState();
     if (widget.favoritesOnly) _folder = _Folder.favorites;
     _load();
+    // 웹이나 다른 기기에서 고친 것이 들어오면 목록을 다시 읽는다
+    SyncService.instance.revision.addListener(_onSynced);
+  }
+
+  void _onSynced() {
+    if (mounted) _load();
   }
 
   @override
   void dispose() {
+    SyncService.instance.revision.removeListener(_onSynced);
     _search.dispose();
     super.dispose();
   }

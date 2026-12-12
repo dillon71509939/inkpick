@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'db/app_database.dart';
+import 'services/sync_service.dart';
 import 'ui/splash_page.dart';
 import 'ui/theme.dart';
 
@@ -13,6 +14,12 @@ Future<void> main() async {
     appThemeMode.value = themeModeFromName(await AppDatabase.instance.getSetting('theme_mode'));
   } catch (_) {
     // 저장소 문제는 첫 화면에서 다시 알린다
+  }
+  // 동기화 준비: 로그인해 둔 계정이 있으면 서버와 맞추기 시작한다. 실패해도 앱은 그대로 쓴다.
+  try {
+    await SyncService.instance.init();
+  } catch (_) {
+    // 동기화 없이 시작한다
   }
   runApp(const InkPickApp());
 }

@@ -1,4 +1,4 @@
-# 잉크픽 (InkPick) v1.6
+# 잉크픽 (InkPick) v1.7
 
 손으로 쓴 필기를 텍스트 문서로 바꾸고, 그 안의 일정을 찾아 캘린더와 플래너에 넣어 주는 필기 노트 앱.
 Flutter / Dart, Android 대상.
@@ -33,7 +33,7 @@ Flutter / Dart, Android 대상.
 4. **`run.bat`** — USB 디버깅을 켠 폰을 연결하고 실행하면 폰에서 앱이 뜬다.
 5. **`build_debug.bat`** — 폰을 연결하지 않고 디버그 APK를 만든다. 결과: `dist\inkpick-debug.apk` (팀원·태블릿 설치용)
 6. **`build_share.bat`** — 팀 공유용 APK를 만든다. **AI 키를 넣지 않고** 빌드한다. 결과: `dist\inkpick-v<버전>-nokey.apk` (노션 등에 올려도 되는 파일)
-7. **`build_apk.bat`** — 배포용 APK를 만든다. 결과: `dist\inkpick-1.6.0.apk`
+7. **`build_apk.bat`** — 배포용 APK를 만든다. 결과: `dist\inkpick-1.7.0.apk`
    - 이 파일을 폰으로 옮겨 누르면 설치된다("출처를 알 수 없는 앱" 허용 필요).
 
 ### AI 키를 넣는 두 가지 방법
@@ -88,6 +88,9 @@ lib/
   models/models.dart               InkStroke · Note · Subject · ScheduleEvent (순수 Dart)
   util/dates.dart                  한국어 날짜 표시·계산, 달력 칸
   util/ink_rows.dart               ★ 획을 어느 줄에 넣을지(받침이 아랫줄로 내려가도 같은 줄로)
+  sync/sync_records.dart           ★ 동기화의 순수한 부분: 노트를 레코드로 쪼개기, 달라진 것 고르기, 받은 것 반영
+  sync/sync_config.dart            동기화 서버 주소, 구글 클라이언트 ID
+  services/sync_service.dart       동기화: 올리기 → 받기, 서버 알림 듣기, 구글 로그인
   util/doc_structure.dart          ★ 필기의 형식 읽기(들여쓰기·제목·목록·강조·문단)
   util/folder_rules.dart           ★ 자동 분류, 시간표에서 지금 수업 찾기, 검색, 필기 통계
   parser/schedule_parser.dart      ★ 일정 규칙 파서 — 날짜·시간·과목·행위, 자모 편집 거리
@@ -123,7 +126,7 @@ lib/
     widgets/month_calendar.dart    월 달력
     widgets/event_editor.dart      일정 추가·수정 시트
     widgets/subject_picker.dart    과목 고르기
-test/                              단위 테스트 134개 (파서 · LLM 프롬프트/응답 · LLM 요청 흐름 · 줄 배정 · 달력 · 저장 형식 · PDF · 필기 형식 · 폴더·시간표 규칙)
+test/                              단위 테스트 145개 (파서 · LLM 프롬프트/응답 · LLM 요청 흐름 · 줄 배정 · 달력 · 저장 형식 · PDF · 필기 형식 · 폴더·시간표 규칙 · 동기화)
 android_assets/                    앱 아이콘(setup.bat이 android 폴더로 복사)
 setup.bat · run.bat · build_apk.bat
 ```

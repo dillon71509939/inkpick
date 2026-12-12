@@ -1,4 +1,4 @@
-// sqflite 로컬 DB. 서버 없음 — 모든 데이터는 기기 안에만 저장한다.
+// sqflite 로컬 DB. 모든 데이터는 먼저 기기 안에 저장한다. 로그인하면 동기화가 이 DB와 서버를 맞춘다(services/sync_service.dart).
 import 'package:sqflite/sqflite.dart';
 
 import '../models/models.dart';
@@ -15,7 +15,7 @@ class AppDatabase {
     final dir = await getDatabasesPath();
     final opened = await openDatabase(
       '$dir/inkpick_v2.db',
-      version: 4,
+      version: 5,
       onUpgrade: (Database d, int oldVersion, int newVersion) async {
         // 1 → 2 (v1.0): 정리 문서, 일정 완료 표시, 일정이 나온 줄 번호
         if (oldVersion < 2) {
@@ -40,18 +40,31 @@ class AppDatabase {
               end_min INTEGER NOT NULL,
               room TEXT NOT NULL DEFAULT '')''');
         }
+        // 4 → 5 (v1.7): 동기화. 노트와 폴더에 기기끼리 통하는 고유 id를 주고, 서버에 올린 상태를 적어 두는 표를 만든다
+        if (oldVersion < 5) {
+          await d.execute('ALTER TABLE note ADD COLUMN uid TEXT');
+          await d.execute('ALTER TABLE subject ADD COLUMN uid TEXT');
+          for (final table in <String>['note', 'subject']) {
+            for (final r in await d.query(table, columns: <String>['id'])) {
+              await d.update(table, <String, Object?>{'uid': newUid()}, where: 'id = ?', whereArgs: <Object?>[r['id']]);
+            }
+          }
+          await d.execute(_createShadow);
+        }
       },
       onCreate: (Database d, int version) async {
         await d.execute('CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT)');
         await d.execute('''
           CREATE TABLE subject (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            uid TEXT,
             name TEXT NOT NULL,
             aliases TEXT NOT NULL DEFAULT '[]',
             color INTEGER NOT NULL)''');
         await d.execute('''
           CREATE TABLE note (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            uid TEXT,
             title TEXT NOT NULL DEFAULT '',
             strokes TEXT NOT NULL DEFAULT '[]',
             lines TEXT NOT NULL DEFAULT '{}',
@@ -94,10 +107,109 @@ class AppDatabase {
             line_text TEXT NOT NULL,
             accepted INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL)''');
+        await d.execute(_createShadow);
       },
     );
     _db = opened;
     return opened;
+  }
+
+  /// 서버에 마지막으로 올렸거나 서버에서 받은 레코드의 지문. 지금 내용과 다르면 "고쳤다", 여기에만 있으면 "지웠다"는 뜻이다.
+  static const String _createShadow = '''
+    CREATE TABLE IF NOT EXISTS sync_shadow (
+      kind TEXT NOT NULL,
+      id TEXT NOT NULL,
+      note_uid TEXT,
+      hash TEXT NOT NULL,
+      PRIMARY KEY (kind, id))''';
+
+  /// DB가 바뀔 때 불린다(동기화가 "올릴 것이 생겼다"를 알게 하는 통로). 동기화 자신이 쓸 때는 부르지 않는다.
+  void Function()? onLocalChange;
+
+  void _changed() => onLocalChange?.call();
+
+  // ---------------------------------------------------------------- 동기화용
+  /// 휴지통에 있는 것까지 모든 노트
+  Future<List<Note>> allNotes() async {
+    final d = await db;
+    return [for (final r in await d.query('note')) Note.fromRow(r)];
+  }
+
+  Future<Note?> noteByUid(String uid) async {
+    final d = await db;
+    final rows = await d.query('note', where: 'uid = ?', whereArgs: [uid], limit: 1);
+    return rows.isEmpty ? null : Note.fromRow(rows.first);
+  }
+
+  /// 동기화가 서버에서 받은 것을 적을 때 쓴다: [onLocalChange]를 부르지 않는다(받은 것을 다시 올리려 들지 않게).
+  Future<void> saveFromSync(Note n) async {
+    final d = await db;
+    final row = n.toRow()..remove('id');
+    final id = n.id;
+    if (id == null) {
+      n.id = await d.insert('note', row);
+    } else {
+      await d.update('note', row, where: 'id = ?', whereArgs: [id]);
+    }
+  }
+
+  Future<void> saveSubjectFromSync(Subject s) async {
+    final d = await db;
+    final row = s.toRow()..remove('id');
+    final id = s.id;
+    if (id == null) {
+      s.id = await d.insert('subject', row);
+    } else {
+      await d.update('subject', row, where: 'id = ?', whereArgs: [id]);
+    }
+  }
+
+  Future<void> deleteFromSync({int? noteId, int? subjectId}) async {
+    final keep = onLocalChange;
+    onLocalChange = null;
+    try {
+      if (noteId != null) await deleteNote(noteId);
+      if (subjectId != null) await deleteSubject(subjectId);
+    } finally {
+      onLocalChange = keep;
+    }
+  }
+
+  /// (종류, id) → 지문
+  Future<Map<String, ({String hash, String? noteUid})>> shadow() async {
+    final d = await db;
+    return {
+      for (final r in await d.query('sync_shadow'))
+        '${r['kind']}/${r['id']}': (hash: r['hash'] as String, noteUid: r['note_uid'] as String?)
+    };
+  }
+
+  /// 지문을 고친다. [set]은 넣거나 바꿀 것, [remove]는 지울 것("종류/id").
+  Future<void> updateShadow({
+    List<({String kind, String id, String? noteUid, String hash})> set = const [],
+    List<String> remove = const [],
+  }) async {
+    if (set.isEmpty && remove.isEmpty) return;
+    final d = await db;
+    final batch = d.batch();
+    for (final s in set) {
+      batch.insert(
+        'sync_shadow',
+        {'kind': s.kind, 'id': s.id, 'note_uid': s.noteUid, 'hash': s.hash},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+    for (final key in remove) {
+      final cut = key.indexOf('/');
+      batch.delete('sync_shadow', where: 'kind = ? AND id = ?', whereArgs: [key.substring(0, cut), key.substring(cut + 1)]);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// 로그아웃할 때: 다음에 다른 계정으로 들어오면 처음부터 맞추게 한다.
+  Future<void> clearShadow() async {
+    final d = await db;
+    await d.delete('sync_shadow');
   }
 
   // ---------------------------------------------------------------- 설정
@@ -140,9 +252,11 @@ class AppDatabase {
     if (id == null) {
       final newId = await d.insert('subject', row);
       s.id = newId;
+      _changed();
       return newId;
     }
     await d.update('subject', row, where: 'id = ?', whereArgs: [id]);
+    _changed();
     return id;
   }
 
@@ -152,6 +266,7 @@ class AppDatabase {
     await d.update('note', {'subject_id': null}, where: 'subject_id = ?', whereArgs: [id]);
     await d.update('event', {'subject_id': null}, where: 'subject_id = ?', whereArgs: [id]);
     await d.delete('class_slot', where: 'subject_id = ?', whereArgs: [id]);
+    _changed();
   }
 
   Future<void> addAlias(int subjectId, String alias) async {
@@ -194,6 +309,7 @@ class AppDatabase {
       batch.update('note', {'deleted_at': now}, where: 'id = ?', whereArgs: [id]);
     }
     await batch.commit(noResult: true);
+    _changed();
   }
 
   Future<void> restoreNotes(Iterable<int> ids) async {
@@ -203,6 +319,7 @@ class AppDatabase {
       batch.update('note', {'deleted_at': null}, where: 'id = ?', whereArgs: [id]);
     }
     await batch.commit(noResult: true);
+    _changed();
   }
 
   /// 휴지통에 넣은 지 [days]일이 지난 노트를 완전히 지운다. 지운 개수를 돌려준다.
@@ -224,6 +341,7 @@ class AppDatabase {
       batch.update('note', {'subject_id': subjectId}, where: 'id = ?', whereArgs: [id]);
     }
     await batch.commit(noResult: true);
+    _changed();
   }
 
   // ---------------------------------------------------------------- 시간표
@@ -265,9 +383,11 @@ class AppDatabase {
     if (id == null) {
       final newId = await d.insert('note', row);
       n.id = newId;
+      _changed();
       return newId;
     }
     await d.update('note', row, where: 'id = ?', whereArgs: [id]);
+    _changed();
     return id;
   }
 
@@ -275,6 +395,7 @@ class AppDatabase {
   Future<void> setFavorite(int id, bool favorite) async {
     final d = await db;
     await d.update('note', {'fav': favorite ? 1 : 0}, where: 'id = ?', whereArgs: [id]);
+    _changed();
   }
 
   /// 노트를 완전히 지운다(되살릴 수 없다). 보통은 [trashNotes]를 쓴다.
@@ -283,6 +404,7 @@ class AppDatabase {
     await d.delete('note', where: 'id = ?', whereArgs: [id]);
     await d.delete('suggestion_log', where: 'note_id = ?', whereArgs: [id]);
     await d.update('event', {'note_id': null}, where: 'note_id = ?', whereArgs: [id]);
+    _changed();
   }
 
   // ---------------------------------------------------------------- 일정

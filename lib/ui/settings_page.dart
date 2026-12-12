@@ -8,6 +8,7 @@ import '../services/app_settings.dart';
 import '../services/calendar_service.dart';
 import '../services/llm_service.dart';
 import '../services/schedule_service.dart';
+import '../services/sync_service.dart';
 import '../util/dates.dart';
 import 'intro_page.dart';
 import 'theme.dart';
@@ -378,6 +379,83 @@ class _SettingsPageState extends State<SettingsPage> {
     _load();
   }
 
+  // ------------------------------------------------------------ 계정과 동기화
+  bool _signingIn = false;
+
+  Future<void> _signIn() async {
+    setState(() => _signingIn = true);
+    final error = await SyncService.instance.signInWithGoogle();
+    if (!mounted) return;
+    setState(() => _signingIn = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(error ?? '로그인했습니다. 노트를 서버와 맞추는 중입니다.')),
+    );
+  }
+
+  Future<void> _signOut() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: Text('로그아웃'),
+        content: Text('이 기기의 노트는 그대로 남습니다. 로그아웃한 동안 고친 것은 다시 로그인하면 서버와 맞춰집니다.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text('취소')),
+          FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: Text('로그아웃')),
+        ],
+      ),
+    );
+    if (ok == true) await SyncService.instance.signOut();
+  }
+
+  /// 로그인 상태와 동기화 상태. 상태가 바뀌면 이 부분만 다시 그린다.
+  Widget _buildSync() {
+    return ValueListenableBuilder<SyncStatus>(
+      valueListenable: SyncService.instance.status,
+      builder: (BuildContext context, SyncStatus s, Widget? _) {
+        if (!s.signedIn) {
+          return Column(
+            children: [
+              ListTile(
+                leading: Icon(Icons.cloud_off_outlined),
+                title: Text('구글 계정으로 로그인'),
+                subtitle: Text(
+                  s.error ?? '로그인하면 이 기기의 노트가 서버에 올라가고, 웹(memo.eskr.co.kr)과 다른 기기에서 같은 노트를 보고 고칠 수 있습니다.',
+                ),
+                trailing: _signingIn
+                    ? SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5))
+                    : Icon(Icons.chevron_right),
+                onTap: _signingIn ? null : _signIn,
+              ),
+            ],
+          );
+        }
+        final last = s.lastSync;
+        final state = s.busy
+            ? '맞추는 중'
+            : (s.error != null ? '실패: ${s.error}' : (last == null ? '대기 중' : '마지막으로 맞춘 때 ${fmtStamp(last)}'));
+        return Column(
+          children: [
+            ListTile(
+              leading: Icon(Icons.account_circle_outlined),
+              title: Text(s.email.isEmpty ? '로그인됨' : s.email),
+              subtitle: Text('웹: memo.eskr.co.kr'),
+              trailing: TextButton(onPressed: _signOut, child: Text('로그아웃')),
+            ),
+            ListTile(
+              leading: Icon(s.error != null ? Icons.cloud_off_outlined : Icons.cloud_done_outlined),
+              title: Text('지금 동기화'),
+              subtitle: Text(state),
+              trailing: s.busy
+                  ? SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5))
+                  : Icon(Icons.sync),
+              onTap: s.busy ? null : () => SyncService.instance.sync(),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading) {
@@ -410,6 +488,9 @@ class _SettingsPageState extends State<SettingsPage> {
             trailing: Icon(Icons.chevron_right),
             onTap: _chooseTheme,
           ),
+          Divider(height: 32),
+          _sectionTitle('계정과 동기화'),
+          _buildSync(),
           Divider(height: 32),
           _sectionTitle('필기와 일정'),
           SwitchListTile(
@@ -616,7 +697,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           ListTile(
             leading: Icon(Icons.info_outline),
-            title: Text('잉크픽 1.6.0'),
+            title: Text('잉크픽 1.7.0'),
             subtitle: Text('필기 인식: Google ML Kit(기기 안에서 처리)\nAI 교정·일정 찾기·문서 정리: Google Gemini API\n노트와 일정은 이 기기에만 저장됩니다'),
             isThreeLine: true,
           ),
