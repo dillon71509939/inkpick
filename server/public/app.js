@@ -85,8 +85,10 @@ async function push() {
     }
     setSync('ok', '저장됨');
   } catch (e) {
-    setSync('off', '저장 대기 중');
-    schedulePush(3000); // 끊겼으면 조금 뒤에 다시
+    const full = e.message.includes('저장 공간');
+    setSync('off', full ? '저장 공간이 가득 참' : '저장 대기 중');
+    $('sync-state').title = e.message;
+    schedulePush(full ? 30000 : 3000); // 끊겼으면 조금 뒤에 다시. 가득 찼으면 천천히(노트를 지우면 풀린다)
   } finally {
     pushing = false;
     if (state.queue.length) schedulePush();

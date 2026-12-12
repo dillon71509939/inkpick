@@ -9,7 +9,12 @@ import { DatabaseSync } from 'node:sqlite';
 /** 받을 수 있는 레코드 종류 */
 export const KINDS = new Set(['note', 'stroke', 'line', 'folder', 'event', 'slot']);
 
-export function openDb(path) {
+/** 한 사람이 쓸 수 있는 양을 넘었을 때 */
+export class QuotaError extends Error {}
+/** 가입할 수 있는 사람 수를 넘었을 때 */
+export class UserLimitError extends Error {}
+
+export function openDb(path, limits = {}) {
   const db = new DatabaseSync(path);
   db.exec(`
     PRAGMA journal_mode = WAL;      -- 쓰는 중에도 읽을 수 있고, 갑자기 꺼져도 파일이 깨지지 않는다
@@ -40,15 +45,25 @@ export function openDb(path) {
     CREATE INDEX IF NOT EXISTS record_owner_seq ON record(owner_id, seq);
     CREATE INDEX IF NOT EXISTS record_note ON record(owner_id, note_id);
 
+    -- 사용자마다 지금 쓰고 있는 양(지우지 않은 레코드의 내용 길이 합)
+    CREATE TABLE IF NOT EXISTS usage (owner_id INTEGER PRIMARY KEY REFERENCES user(id), bytes INTEGER NOT NULL);
+
     CREATE TABLE IF NOT EXISTS counter (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
     INSERT OR IGNORE INTO counter(name, value) VALUES ('seq', 0);
   `);
-  return new Store(db);
+  return new Store(db, limits);
 }
 
 export class Store {
-  constructor(db) {
+  /**
+   * @param {object} limits
+   * @param {number} [limits.quotaBytes] 한 사람이 쓸 수 있는 양. 0이면 제한 없음
+   * @param {number} [limits.maxUsers]   가입할 수 있는 사람 수. 0이면 제한 없음
+   */
+  constructor(db, { quotaBytes = 0, maxUsers = 0 } = {}) {
     this.db = db;
+    this.quotaBytes = quotaBytes;
+    this.maxUsers = maxUsers;
     this.q = {
       userBySub: db.prepare('SELECT * FROM user WHERE google_sub = ?'),
       userById: db.prepare('SELECT * FROM user WHERE id = ?'),
@@ -63,6 +78,10 @@ export class Store {
         ON CONFLICT(owner_id, kind, id) DO UPDATE SET
           note_id = excluded.note_id, data = excluded.data, deleted = excluded.deleted,
           seq = excluded.seq, updated_at = excluded.updated_at, device = excluded.device`),
+      userCount: db.prepare('SELECT COUNT(*) AS n FROM user'),
+      usage: db.prepare('SELECT bytes FROM usage WHERE owner_id = ?'),
+      usageScan: db.prepare('SELECT COALESCE(SUM(LENGTH(data)), 0) AS bytes FROM record WHERE owner_id = ? AND deleted = 0'),
+      setUsage: db.prepare('INSERT INTO usage(owner_id, bytes) VALUES (?, ?) ON CONFLICT(owner_id) DO UPDATE SET bytes = excluded.bytes'),
       since: db.prepare('SELECT * FROM record WHERE owner_id = ? AND seq > ? ORDER BY seq LIMIT ?'),
     };
   }
@@ -78,6 +97,9 @@ export class Store {
       this.q.updateUser.run(email, name, picture, found.id);
       return { ...found, email, name, picture };
     }
+    if (this.maxUsers > 0 && this.q.userCount.get().n >= this.maxUsers) {
+      throw new UserLimitError('지금은 새로 가입할 수 없습니다. 가입 인원이 가득 찼습니다.');
+    }
     const r = this.q.insertUser.run(sub, email, name, picture, Date.now());
     return this.q.userById.get(Number(r.lastInsertRowid));
   }
@@ -90,6 +112,15 @@ export class Store {
     return this.q.latest.get(ownerId).latest;
   }
 
+  /** 이 사람이 지금 쓰고 있는 양(바이트에 가까운 글자 수). 기록이 없으면 한 번 세어서 적어 둔다. */
+  usage(ownerId) {
+    const row = this.q.usage.get(ownerId);
+    if (row) return row.bytes;
+    const bytes = this.q.usageScan.get(ownerId).bytes;
+    this.q.setUsage.run(ownerId, bytes);
+    return bytes;
+  }
+
   /**
    * 레코드 여러 개를 한 번에 저장한다. 전부 저장되거나 하나도 저장되지 않는다(중간에 꺼져도 반쪽이 남지 않는다).
    * 같은 (kind, id)가 이미 있으면 덮어쓴다: 나중에 도착한 것이 이긴다.
@@ -100,19 +131,28 @@ export class Store {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const now = Date.now();
+      const before = this.usage(ownerId);
+      let used = before;
       for (const r of records) {
         const old = this.q.get.get(ownerId, r.kind, r.id);
-        const data = JSON.stringify(r.data ?? {});
         const deleted = r.deleted ? 1 : 0;
+        // 지운 레코드는 내용을 비운다(자리를 돌려준다). "지워졌다"는 표시만 남는다
+        const data = deleted ? '{}' : JSON.stringify(r.data ?? {});
         // 내용이 그대로면 번호를 새로 매기지 않는다(같은 것을 두 번 보내도 다른 기기가 다시 받지 않는다)
         if (old && old.data === data && old.deleted === deleted && (old.note_id ?? null) === (r.noteId ?? null)) {
           applied.push({ kind: r.kind, id: r.id, seq: old.seq });
           continue;
         }
+        used += (deleted ? 0 : data.length) - (old && old.deleted === 0 ? old.data.length : 0);
         const seq = this.q.nextSeq.get().value;
         this.q.upsert.run(ownerId, r.kind, r.id, r.noteId ?? null, data, deleted, seq, now, device);
         applied.push({ kind: r.kind, id: r.id, seq });
       }
+      // 늘어나는 저장만 막는다. 지우거나 줄이는 것은 가득 찬 뒤에도 된다(그래야 자리를 비울 수 있다)
+      if (this.quotaBytes > 0 && used > this.quotaBytes && used > before) {
+        throw new QuotaError('저장 공간이 가득 찼습니다. 필요 없는 노트를 지운 뒤 다시 시도해 주세요.');
+      }
+      if (used !== before) this.q.setUsage.run(ownerId, Math.max(0, used));
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');

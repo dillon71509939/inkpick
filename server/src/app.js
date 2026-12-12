@@ -11,7 +11,7 @@ import http from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
-import { KINDS } from './db.js';
+import { KINDS, QuotaError, UserLimitError } from './db.js';
 
 const MAX_BODY = 8 * 1024 * 1024; // 요청 하나의 최대 크기
 const MAX_RECORDS = 2000; // 한 번에 보낼 수 있는 레코드 수
@@ -123,7 +123,7 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
         log('구글 토큰 확인 실패:', e.message);
         throw new HttpError(401, '구글 로그인을 확인하지 못했습니다.');
       }
-      const user = store.upsertUser(profile);
+      const user = store.upsertUser(profile); // 처음 온 구글 계정이면 여기서 가입된다
       return send(res, 200, { token: await auth.issue(user.id), user: publicUser(user) });
     }
 
@@ -137,7 +137,11 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
 
     if (route === 'GET /api/me') {
       const user = await requireUser(req);
-      return send(res, 200, { user: publicUser(user), latest: store.latest(user.id) });
+      return send(res, 200, {
+        user: publicUser(user),
+        latest: store.latest(user.id),
+        usage: { used: store.usage(user.id), quota: store.quotaBytes },
+      });
     }
 
     if (route === 'GET /api/sync') {
@@ -193,7 +197,8 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       if (url.pathname.startsWith('/api/')) await api(req, res, url);
       else await staticFile(req, res, url);
     } catch (e) {
-      const status = e instanceof HttpError ? e.status : 500;
+      // 507: 저장 공간 부족, 403: 가입 인원 초과
+      const status = e instanceof HttpError ? e.status : e instanceof QuotaError ? 507 : e instanceof UserLimitError ? 403 : 500;
       if (status === 500) log('오류:', e);
       if (!res.headersSent) send(res, status, { error: status === 500 ? '서버 오류입니다.' : e.message });
       else res.end();

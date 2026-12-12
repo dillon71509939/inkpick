@@ -3,6 +3,8 @@
 //   DATA_DIR          DB 파일을 둘 폴더 (기본 ./data). Docker에서는 볼륨에 연결한다
 //   SESSION_SECRET    세션 토큰 서명용 비밀값, 32자 이상 (필수)
 //   GOOGLE_CLIENT_IDS 구글 OAuth 클라이언트 ID. 여러 개면 쉼표로 구분. 첫 번째가 웹용
+//   USER_QUOTA_MB     한 사람이 쓸 수 있는 양(MB). 기본 100. 0이면 제한 없음
+//   MAX_USERS         가입할 수 있는 사람 수. 기본 300. 0이면 제한 없음
 //   DEV_LOGIN=1       개발용 로그인 허용. 운영에서는 주지 않는다
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -16,9 +18,12 @@ const port = Number(process.env.PORT ?? 8080);
 const dataDir = process.env.DATA_DIR ?? path.join(here, '..', 'data');
 const googleClientIds = (process.env.GOOGLE_CLIENT_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 const devLogin = process.env.DEV_LOGIN === '1';
+const number = (value, fallback) => (Number.isFinite(Number(value)) && value !== undefined && value !== '' ? Number(value) : fallback);
+const quotaMb = number(process.env.USER_QUOTA_MB, 100);
+const maxUsers = number(process.env.MAX_USERS, 300);
 
 mkdirSync(dataDir, { recursive: true });
-const store = openDb(path.join(dataDir, 'inkpick.db'));
+const store = openDb(path.join(dataDir, 'inkpick.db'), { quotaBytes: Math.round(quotaMb * 1024 * 1024), maxUsers });
 const auth = new Auth({ secret: process.env.SESSION_SECRET ?? '', googleClientIds });
 const server = createApp({
   store,
@@ -30,7 +35,7 @@ const server = createApp({
 });
 
 server.listen(port, () => {
-  console.log(`잉크픽 서버가 ${port}번 포트에서 듣고 있습니다. 구글 클라이언트 ${googleClientIds.length}개, 개발 로그인 ${devLogin ? '켜짐' : '꺼짐'}`);
+  console.log(`잉크픽 서버가 ${port}번 포트에서 듣고 있습니다. 구글 클라이언트 ${googleClientIds.length}개, 개발 로그인 ${devLogin ? '켜짐' : '꺼짐'}, 한 사람 ${quotaMb || '무제한'}MB, 가입 ${maxUsers || '무제한'}명까지`);
   if (googleClientIds.length === 0 && !devLogin) console.log('경고: GOOGLE_CLIENT_IDS가 없어 아무도 로그인할 수 없습니다.');
 });
 

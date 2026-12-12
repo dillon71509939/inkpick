@@ -11,8 +11,8 @@ import { createApp } from '../src/app.js';
 
 const SECRET = 'test-secret-test-secret-test-secret-1234';
 
-function start(dbPath, extra = {}) {
-  const store = openDb(dbPath);
+function start(dbPath, extra = {}, limits = {}) {
+  const store = openDb(dbPath, limits);
   const auth = new Auth({
     secret: SECRET,
     // 구글 확인을 흉내 낸다: "good:이름" 꼴만 통과
@@ -225,6 +225,50 @@ test('서버를 껐다 켜도 남아 있고, 꺼져 있던 동안 빠진 것을 
     ws.ws.close();
     await s.stop();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('용량 제한: 가득 차면 더 못 올리고, 지우면 다시 올릴 수 있다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ink-'));
+  const s = await start(path.join(dir, 'a.db'), {}, { quotaBytes: 3000 });
+  try {
+    const token = await login(s.base, 'dillon');
+    const other = await login(s.base, 'other');
+    const big = (id) => ({ kind: 'stroke', id, noteId: 'n1', data: { p: 'x'.repeat(1200) } });
+    assert.equal((await call(s.base, 'POST', '/api/sync', { token, body: { records: [big('a'), big('b')] } })).status, 200);
+    const full = await call(s.base, 'POST', '/api/sync', { token, body: { records: [big('c')] } });
+    assert.equal(full.status, 507);
+    assert.match(full.json.error, /저장 공간/);
+    // 거절된 것은 하나도 저장되지 않았다
+    assert.equal((await call(s.base, 'GET', '/api/sync?since=0', { token })).json.records.length, 2);
+    const me = await call(s.base, 'GET', '/api/me', { token });
+    assert.equal(me.json.usage.quota, 3000);
+    assert.ok(me.json.usage.used > 2400 && me.json.usage.used <= 3000);
+    // 남의 용량과는 상관없다
+    assert.equal((await call(s.base, 'POST', '/api/sync', { token: other, body: { records: [big('a')] } })).status, 200);
+    // 하나 지우면 자리가 나서 다시 올릴 수 있다
+    assert.equal((await call(s.base, 'POST', '/api/sync', { token, body: { records: [{ kind: 'stroke', id: 'a', noteId: 'n1', deleted: true }] } })).status, 200);
+    assert.equal((await call(s.base, 'POST', '/api/sync', { token, body: { records: [big('c')] } })).status, 200);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('가입 인원 제한: 가득 차면 새 계정은 못 들어오고, 있던 계정은 그대로 로그인된다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ink-'));
+  const s = await start(path.join(dir, 'a.db'), {}, { maxUsers: 2 });
+  try {
+    await login(s.base, 'one');
+    await login(s.base, 'two');
+    const third = await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:three' } });
+    assert.equal(third.status, 403);
+    assert.match(third.json.error, /가입/);
+    const again = await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:one' } });
+    assert.equal(again.status, 200);
+  } finally {
+    await s.stop();
     rmSync(dir, { recursive: true, force: true });
   }
 });
