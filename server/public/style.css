@@ -7,6 +7,8 @@
           --primary: #8fb4e8; --primary-fg: #10151c; --selected: #263242; --danger: #ef8a7f; }
 }
 * { box-sizing: border-box; }
+/* hidden 속성이 아래의 display 지정(flex, grid)에 지지 않게 한다 */
+[hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; }
 body { font: 15px/1.5 system-ui, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; background: var(--bg); color: var(--text); }
 button, input { font: inherit; color: inherit; }
