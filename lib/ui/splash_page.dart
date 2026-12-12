@@ -3,7 +3,9 @@ import 'package:flutter/material.dart';
 
 import '../db/app_database.dart';
 import 'home_shell.dart';
+import '../services/sync_service.dart';
 import 'intro_page.dart';
+import 'login_page.dart';
 import 'theme.dart';
 import 'widgets/logo.dart';
 
@@ -17,6 +19,7 @@ class SplashPage extends StatefulWidget {
 class _SplashPageState extends State<SplashPage> with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   bool? _onboarded;
+  bool _loginSkipped = false; // "로그인 없이 써 보기"를 고른 적이 있는가
   String? _error;
   bool _animationDone = false;
   bool _left = false;
@@ -44,6 +47,7 @@ class _SplashPageState extends State<SplashPage> with SingleTickerProviderStateM
   Future<void> _check() async {
     try {
       final semester = await AppDatabase.instance.getSemester();
+      _loginSkipped = (await AppDatabase.instance.getSetting('login_skipped')) == '1';
       _onboarded = semester != null;
     } catch (e) {
       if (!mounted) return;
@@ -61,7 +65,11 @@ class _SplashPageState extends State<SplashPage> with SingleTickerProviderStateM
     Navigator.of(context).pushReplacement(
       PageRouteBuilder<void>(
         transitionDuration: const Duration(milliseconds: 350),
-        pageBuilder: (_, __, ___) => done ? const HomeShell() : const IntroPage(),
+        pageBuilder: (_, __, ___) {
+          final Widget next = done ? const HomeShell() : const IntroPage();
+          // 로그인이 안 돼 있으면 로그인 화면을 먼저 보인다("로그인 없이 써 보기"를 고른 적이 있으면 건너뛴다)
+          return (SyncService.instance.signedIn || _loginSkipped) ? next : LoginPage(next: next);
+        },
         transitionsBuilder: (_, Animation<double> a, __, Widget child) => FadeTransition(opacity: a, child: child),
       ),
     );
