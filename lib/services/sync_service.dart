@@ -368,6 +368,12 @@ class SyncService {
     if (!signedIn || _socket != null) return;
     try {
       final res = await _request('POST', '/api/ws-ticket');
+      // 서버가 로그인을 연장해 줬으면 새 토큰으로 바꿔 둔다(쓰는 동안에는 30일이 지나도 로그인이 풀리지 않는다)
+      final fresh = res['token'];
+      if (fresh is String && fresh.isNotEmpty) {
+        _token = fresh;
+        await _db.setSetting('sync_token', fresh);
+      }
       final url = '${kSyncServer.replaceFirst('http', 'ws')}/ws?ticket=${res['ticket']}';
       final socket = await WebSocket.connect(url).timeout(const Duration(seconds: 15));
       socket.pingInterval = const Duration(seconds: 25);

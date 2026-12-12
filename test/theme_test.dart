@@ -22,4 +22,23 @@ void main() {
       expect(accentFromSetting('12345'), kAccentChoices[0].$2);
     });
   });
+
+  group('종이 모양의 선 간격', () {
+    test('모양마다 (가로줄, 세로줄, 점) 간격', () {
+      expect(paperSpacing('lined', 64), (64.0, 0.0, 0.0));
+      expect(paperSpacing('lined_narrow', 64), (32.0, 0.0, 0.0));
+      expect(paperSpacing('lined_wide', 64), (128.0, 0.0, 0.0));
+      expect(paperSpacing('grid', 64), (32.0, 32.0, 0.0));
+      expect(paperSpacing('grid_narrow', 64), (16.0, 16.0, 0.0));
+      expect(paperSpacing('grid_wide', 64), (64.0, 64.0, 0.0));
+      expect(paperSpacing('dots', 64), (0.0, 0.0, 32.0));
+      expect(paperSpacing('plain', 64), (0.0, 0.0, 0.0));
+    });
+    test('모르는 이름은 줄로 그린다', () {
+      expect(paperSpacing('something', 50), (50.0, 0.0, 0.0));
+    });
+    test('고르는 창의 이름은 모두 서로 다르다', () {
+      expect(kPaperKinds.map((k) => k.$1).toSet().length, kPaperKinds.length);
+    });
+  });
 }

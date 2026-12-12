@@ -29,6 +29,7 @@ function start(dbPath, extra = {}, limits = {}) {
       resolve({
         base,
         store,
+        auth,
         stop: () => new Promise((r) => server.close(() => (store.close(), r()))),
       });
     });
@@ -289,6 +290,52 @@ test('웹페이지: CSS·JS 주소에 내용 지문이 붙어, 새 버전을 올
     assert.match(await res.text(), /\[hidden\]/);
     // 폴더 밖의 파일은 주지 않는다
     assert.equal((await fetch(s.base + '/..%2f..%2fpackage.json')).status, 404);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('계정 삭제: 확인 이메일이 맞아야 지워지고, 지운 뒤에는 토큰도 노트도 남지 않는다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'inkpick-'));
+  const s = await start(path.join(dir, 'db.sqlite'));
+  try {
+    const a = (await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:ann' } })).json;
+    const b = (await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:bob' } })).json;
+    const note = (id) => ({ kind: 'note', id, data: { title: id } });
+    await call(s.base, 'POST', '/api/sync', { token: a.token, body: { device: 'd', records: [note('n1')] } });
+    await call(s.base, 'POST', '/api/sync', { token: b.token, body: { device: 'd', records: [note('n2')] } });
+
+    // 확인 글이 틀리면 지우지 않는다
+    assert.equal((await call(s.base, 'DELETE', '/api/me', { token: a.token, body: { confirm: 'wrong' } })).status, 400);
+    assert.equal((await call(s.base, 'GET', '/api/sync?since=0', { token: a.token })).json.records.length, 1);
+
+    assert.equal((await call(s.base, 'DELETE', '/api/me', { token: a.token, body: { confirm: 'ann@example.com' } })).status, 200);
+    assert.equal((await call(s.base, 'GET', '/api/me', { token: a.token })).status, 401); // 예전 토큰은 더 못 쓴다
+    // 다른 사람의 것은 그대로다
+    assert.equal((await call(s.base, 'GET', '/api/sync?since=0', { token: b.token })).json.records.length, 1);
+    // 같은 구글 계정으로 다시 들어오면 빈 계정이다
+    const again = (await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:ann' } })).json;
+    assert.equal((await call(s.base, 'GET', '/api/sync?since=0', { token: again.token })).json.records.length, 0);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('로그인 연장: 오래된 토큰으로 연결하면 새 토큰을 같이 받고, 방금 만든 토큰은 그대로 쓴다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'inkpick-'));
+  const s = await start(path.join(dir, 'db.sqlite'));
+  try {
+    const a = (await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:ann' } })).json;
+    const first = (await call(s.base, 'POST', '/api/ws-ticket', { token: a.token })).json;
+    assert.ok(first.ticket);
+    assert.equal(first.token, undefined); // 방금 만든 토큰은 바꾸지 않는다
+
+    s.auth.renewAfterSeconds = -1; // "하루가 지난 것"으로 친다
+    const later = (await call(s.base, 'POST', '/api/ws-ticket', { token: a.token })).json;
+    assert.ok(later.token);
+    assert.equal((await call(s.base, 'GET', '/api/me', { token: later.token })).status, 200);
   } finally {
     await s.stop();
     rmSync(dir, { recursive: true, force: true });

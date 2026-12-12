@@ -161,6 +161,23 @@ export class Store {
     return applied;
   }
 
+  /**
+   * 계정 삭제: 이 사람의 레코드, 사용량 기록, 계정 정보를 모두 지운다. 되돌릴 수 없다.
+   * 같은 구글 계정으로 다시 로그인하면 빈 새 계정이 만들어진다.
+   */
+  deleteUser(ownerId) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM record WHERE owner_id = ?').run(ownerId);
+      this.db.prepare('DELETE FROM usage WHERE owner_id = ?').run(ownerId);
+      this.db.prepare('DELETE FROM user WHERE id = ?').run(ownerId);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
   /** [since]번 뒤에 바뀐 레코드를 번호 순서로. 지워진 것도 "지워졌다"는 표시로 온다. */
   pull(ownerId, since, limit = 500) {
     const rows = this.q.since.all(ownerId, since, limit + 1);

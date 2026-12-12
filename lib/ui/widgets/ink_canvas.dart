@@ -294,6 +294,57 @@ class _InkCanvasState extends State<InkCanvas> {
   }
 }
 
+/// 종이 모양에 맞는 선(줄, 격자, 점)을 그린다. 필기 화면과 종이 모양 고르는 창의 미리보기가 같이 쓴다.
+void paintPaperRules(Canvas canvas, Size size, String paper, double rowHeight, Color color) {
+  final (h, v, dots) = paperSpacing(paper, rowHeight);
+  final rule = Paint()
+    ..color = color
+    ..strokeWidth = 1;
+  if (h > 0) {
+    for (var y = h; y < size.height; y += h) {
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), rule);
+    }
+  }
+  if (v > 0) {
+    for (var x = v; x < size.width; x += v) {
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), rule);
+    }
+  }
+  if (dots > 0) {
+    final dot = Paint()..color = color;
+    for (var y = dots; y < size.height; y += dots) {
+      for (var x = dots; x < size.width; x += dots) {
+        canvas.drawCircle(Offset(x, y), 1.2, dot);
+      }
+    }
+  }
+}
+
+/// 종이 모양 미리보기(고르는 창의 작은 그림)
+class PaperPreview extends StatelessWidget {
+  final String paper;
+  const PaperPreview({super.key, required this.paper});
+
+  @override
+  Widget build(BuildContext context) => CustomPaint(painter: _PaperPreviewPainter(paper, AppColors.dark));
+}
+
+class _PaperPreviewPainter extends CustomPainter {
+  final String paper;
+  final bool dark;
+  _PaperPreviewPainter(this.paper, this.dark);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawRect(Offset.zero & size, Paint()..color = kNotePaper);
+    // 작은 그림에서도 모양이 구분되게 줄 간격을 20으로 잡는다. 선은 조금 진하게
+    paintPaperRules(canvas, size, paper, 20, Color.lerp(kNoteRule, kMuted, 0.45)!);
+  }
+
+  @override
+  bool shouldRepaint(covariant _PaperPreviewPainter old) => old.paper != paper || old.dark != dark;
+}
+
 /// 바닥 겹: 종이, 쓰는 줄 표시, 밑줄(또는 모눈)
 class _PagePainter extends CustomPainter {
   final double rowHeight;
@@ -323,33 +374,17 @@ class _PagePainter extends CustomPainter {
         Paint()..color = Color(dark ? 0x162E75B6 : 0x0E2E75B6),
       );
     }
-    final rule = Paint()
-      ..color = kNoteRule
-      ..strokeWidth = 1;
-    if (paper == 'grid') {
-      // 모눈: 한 줄 높이를 둘로 나눈 정사각형 칸
-      final cell = rowHeight / 2;
-      for (var y = cell; y < size.height; y += cell) {
-        canvas.drawLine(Offset(0, y), Offset(size.width, y), rule);
-      }
-      for (var x = cell; x < size.width; x += cell) {
-        canvas.drawLine(Offset(x, 0), Offset(x, size.height), rule);
-      }
-      return;
+    paintPaperRules(canvas, size, paper, rowHeight, kNoteRule);
+    if (paper == 'lined') {
+      // 왼쪽 여백선(공책 느낌 + 줄의 시작 위치 안내)
+      canvas.drawLine(
+        Offset(28, 0),
+        Offset(28, size.height),
+        Paint()
+          ..color = Color(dark ? 0x44E57368 : 0x33C0392B)
+          ..strokeWidth = 1,
+      );
     }
-    if (paper == 'plain') return; // 무지: 선이 없다
-    for (var i = 1; i <= rowCount; i++) {
-      final y = i * rowHeight;
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), rule);
-    }
-    // 왼쪽 여백선(공책 느낌 + 줄의 시작 위치 안내)
-    canvas.drawLine(
-      Offset(28, 0),
-      Offset(28, size.height),
-      Paint()
-        ..color = Color(dark ? 0x44E57368 : 0x33C0392B)
-        ..strokeWidth = 1,
-    );
   }
 
   @override

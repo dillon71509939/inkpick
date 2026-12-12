@@ -1,7 +1,7 @@
 name: inkpick
 description: "잉크픽 — 손으로 쓴 필기를 텍스트 문서로 바꾸고, 쓰는 중에 일정을 찾아 캘린더와 플래너에 넣어 주는 필기 노트앱"
 publish_to: "none"
-version: 1.8.0+22
+version: 1.8.1+23
 
 environment:
   sdk: ">=3.5.0 <4.0.0"

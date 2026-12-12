@@ -167,7 +167,23 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
 
     if (route === 'POST /api/ws-ticket') {
       const user = await requireUser(req);
-      return send(res, 200, { ticket: auth.ticket(user.id) });
+      // 토큰이 오래됐으면 새 토큰도 같이 준다(받은 쪽이 바꿔 저장한다). 그래서 쓰는 동안에는 로그인이 풀리지 않는다
+      const fresh = await auth.renew((req.headers.authorization ?? '').slice(7));
+      return send(res, 200, { ticket: auth.ticket(user.id), ...(fresh ? { token: fresh } : {}) });
+    }
+
+    // 계정 삭제: 서버에 있는 이 사람의 모든 것을 지운다. 실수로 부르지 않게 본인 이메일을 같이 보내야 한다
+    if (route === 'DELETE /api/me') {
+      const user = await requireUser(req);
+      const { confirm } = await readJson(req);
+      if (String(confirm ?? '') !== (user.email || user.name)) {
+        throw new HttpError(400, '확인용 이메일이 맞지 않습니다.');
+      }
+      store.deleteUser(user.id);
+      for (const ws of sockets.get(user.id) ?? []) ws.close(4001, 'account deleted');
+      sockets.delete(user.id);
+      log('계정 삭제:', user.id);
+      return send(res, 200, { ok: true });
     }
 
     throw new HttpError(404, '없는 주소입니다.');

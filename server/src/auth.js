@@ -16,11 +16,12 @@ export class Auth {
    * @param {string[]} o.googleClientIds 이 서비스의 구글 OAuth 클라이언트 ID들
    * @param {Function} [o.verifyGoogle]  테스트에서 구글 확인을 바꿔 끼울 때
    */
-  constructor({ secret, googleClientIds = [], verifyGoogle, sessionDays = 30 }) {
+  constructor({ secret, googleClientIds = [], verifyGoogle, sessionDays = 30, renewAfterSeconds = 86400 }) {
     if (!secret || secret.length < 32) throw new Error('SESSION_SECRET은 32자 이상이어야 합니다.');
     this.key = new TextEncoder().encode(secret);
     this.googleClientIds = googleClientIds;
     this.sessionDays = sessionDays;
+    this.renewAfterSeconds = renewAfterSeconds;
     this.jwks = null;
     this.verifyGoogle = verifyGoogle ?? ((idToken) => this.#verifyGoogle(idToken));
     this.tickets = new Map(); // WebSocket 입장권: 값 → { userId, expires }
@@ -53,6 +54,22 @@ export class Auth {
       const { payload } = await jwtVerify(token, this.key, { algorithms: ['HS256'] });
       const id = Number(payload.sub);
       return Number.isInteger(id) ? id : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 오래 쓰는 사람이 30일마다 다시 로그인하지 않게, 만든 지 하루가 넘은 토큰은 새것으로 바꿔 준다.
+   * 앱과 웹은 연결할 때마다 이것을 받으므로, 한 달 안에 한 번이라도 쓰면 로그인이 이어진다.
+   * 바꿀 필요가 없거나 토큰이 틀리면 null.
+   */
+  async renew(token) {
+    try {
+      const { payload } = await jwtVerify(token, this.key, { algorithms: ['HS256'] });
+      const age = Date.now() / 1000 - (payload.iat ?? 0);
+      if (age < this.renewAfterSeconds) return null;
+      return this.issue(Number(payload.sub));
     } catch {
       return null;
     }

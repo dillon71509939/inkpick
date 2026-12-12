@@ -106,10 +106,11 @@
     </header>
     <button id="new-note" class="primary">새 노트</button>
     <input id="search" type="search" placeholder="노트 검색" aria-label="노트 검색">
+    <select id="filter" aria-label="보여 줄 노트"></select>
     <ul id="notes"></ul>
     <footer>
       <span id="who"></span>
-      <button id="logout" class="link">로그아웃</button>
+      <button id="open-settings" class="link">설정</button>
     </footer>
   </aside>
 
@@ -118,16 +119,23 @@
     <div id="note" hidden>
       <div id="bar">
         <button id="back" class="link" aria-label="노트 목록으로">←</button>
+        <button id="fav" class="link" aria-pressed="false" aria-label="즐겨찾기" title="즐겨찾기">☆</button>
         <input id="title" placeholder="제목" aria-label="제목">
+        <select id="folder" aria-label="폴더" title="폴더"></select>
         <div id="tools" role="toolbar" aria-label="도구">
           <button data-tool="pen" aria-pressed="true">펜</button>
           <button data-tool="highlighter" aria-pressed="false">형광펜</button>
           <button data-tool="eraser" aria-pressed="false">지우개</button>
           <button data-tool="text" aria-pressed="false">글자</button>
           <span id="colors"></span>
+          <select id="width" aria-label="펜 굵기" title="펜 굵기"></select>
+          <button id="undo" aria-label="실행 취소" title="실행 취소 (Ctrl+Z)" disabled>↶</button>
+          <button id="redo" aria-label="다시 실행" title="다시 실행 (Ctrl+Shift+Z)" disabled>↷</button>
+          <select id="paper-kind" aria-label="종이 모양" title="종이 모양"></select>
           <button id="delete-note" class="link danger">삭제</button>
         </div>
       </div>
+      <p id="trash-bar" hidden>휴지통에 있는 노트입니다. 30일 뒤 완전히 지워집니다. <button id="restore">되살리기</button></p>
       <div id="paper-wrap"><canvas id="paper"></canvas><div id="typed"></div></div>
       <details id="text-panel" open>
         <summary>변환 텍스트 <small>손글씨 인식은 앱에서 합니다</small></summary>
@@ -136,6 +144,43 @@
     </div>
   </section>
 </div>
+<!-- 설정 창 -->
+<dialog id="settings" aria-labelledby="settings-title">
+  <form method="dialog" class="dialog-head">
+    <h2 id="settings-title">설정</h2>
+    <button class="link" aria-label="닫기">✕</button>
+  </form>
+  <section>
+    <h3>계정</h3>
+    <p id="account-email"></p>
+    <p class="muted" id="usage-text">사용량을 불러오는 중…</p>
+    <progress id="usage-bar" max="100" value="0" aria-label="저장 공간 사용량"></progress>
+    <p><button id="logout">로그아웃</button></p>
+  </section>
+  <section>
+    <h3>화면</h3>
+    <label>화면 모드
+      <select id="theme">
+        <option value="auto">자동 (기기 설정에 맞춤)</option>
+        <option value="light">라이트</option>
+        <option value="dark">다크</option>
+      </select>
+    </label>
+    <p class="muted">종이는 앱에서 PDF로 뽑을 때와 같게 항상 밝게 보입니다.</p>
+  </section>
+  <section>
+    <h3>정보</h3>
+    <p><a href="privacy.html" target="_blank" rel="noopener">개인정보 처리방침</a></p>
+    <p><a href="https://github.com/dillon71509939/inkpick/releases/latest" target="_blank" rel="noopener">안드로이드 앱 받기</a></p>
+    <p class="muted">손글씨를 글로 바꾸는 일, 일정 찾기, 시간표, 플래너는 앱에서 합니다. 웹은 노트를 보고 고치는 곳입니다.</p>
+    <p class="muted" id="server-version"></p>
+  </section>
+  <section>
+    <h3>계정 삭제</h3>
+    <p class="muted">서버에 있는 노트와 계정 정보를 모두 지웁니다. 되돌릴 수 없습니다. 앱을 설치한 기기 안의 노트는 그 기기에 남습니다.</p>
+    <p><button id="delete-account" class="danger">계정 삭제</button></p>
+  </section>
+</dialog>
 <script type="module" src="app.js"></script>
 </body>
 </html>

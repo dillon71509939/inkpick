@@ -184,8 +184,39 @@ const List<double> kPenWidths = [1.4, 2.2, 3.0, 4.5, 6.5];
 const double kPenWidthMin = 1.0;
 const double kPenWidthMax = 9.0;
 
-/// 종이 모양: 줄 / 모눈 / 무지
-const List<(String, String)> kPaperKinds = [('lined', '줄'), ('grid', '모눈'), ('plain', '무지')];
+/// 종이 모양(저장하는 이름, 화면에 보이는 이름). 웹(server/public/app.js)과 같은 이름을 쓴다
+const List<(String, String)> kPaperKinds = [
+  ('plain', '빈 페이지'),
+  ('lined', '줄'),
+  ('lined_narrow', '좁은 줄'),
+  ('lined_wide', '넓은 줄'),
+  ('grid', '격자'),
+  ('grid_narrow', '좁은 격자'),
+  ('grid_wide', '넓은 격자'),
+  ('dots', '점'),
+];
+
+/// 종이 모양의 선 간격: (가로줄 간격, 세로줄 간격, 점 간격). 0이면 그리지 않는다. [rowHeight]는 노트의 줄 간격.
+(double, double, double) paperSpacing(String paper, double rowHeight) {
+  switch (paper) {
+    case 'plain':
+      return (0, 0, 0);
+    case 'lined_narrow':
+      return (rowHeight / 2, 0, 0);
+    case 'lined_wide':
+      return (rowHeight * 2, 0, 0);
+    case 'grid':
+      return (rowHeight / 2, rowHeight / 2, 0);
+    case 'grid_narrow':
+      return (rowHeight / 4, rowHeight / 4, 0);
+    case 'grid_wide':
+      return (rowHeight, rowHeight, 0);
+    case 'dots':
+      return (0, 0, rowHeight / 2);
+    default:
+      return (rowHeight, 0, 0); // 줄(lined). 모르는 이름도 줄로 그린다
+  }
+}
 
 /// 밝기별 테마. 색은 위의 getter와 같은 값을 쓰도록 여기서는 직접 적는다
 /// (테마를 만드는 시점에는 [AppColors.dark]가 아직 이 밝기로 맞춰지지 않았을 수 있다).
