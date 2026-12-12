@@ -9,6 +9,7 @@
 //   그 밖의 주소            public 폴더의 웹페이지
 import http from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { KINDS, QuotaError, UserLimitError } from './db.js';
@@ -171,6 +172,24 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
     throw new HttpError(404, '없는 주소입니다.');
   }
 
+  /**
+   * index.html 안의 style.css, app.js, icon.svg 주소 뒤에 파일 내용의 지문(?v=…)을 붙인다.
+   * 앞단(Cloudflare)과 브라우저가 CSS·JS를 몇 시간씩 보관하기 때문에, 주소가 그대로면 새 버전을 올려도
+   * 예전 CSS·JS가 새 HTML과 섞여 화면이 깨진다. 내용이 바뀌면 주소가 바뀌게 해서 항상 새것을 받게 한다.
+   */
+  async function withVersions(html) {
+    let out = html;
+    for (const name of ['style.css', 'app.js', 'icon.svg']) {
+      try {
+        const hash = createHash('sha1').update(await readFile(path.join(publicDir, name))).digest('hex').slice(0, 10);
+        out = out.replaceAll(`"${name}"`, `"${name}?v=${hash}"`);
+      } catch {
+        // 파일이 없으면 그대로 둔다
+      }
+    }
+    return out;
+  }
+
   async function staticFile(req, res, url) {
     if (!publicDir || (req.method !== 'GET' && req.method !== 'HEAD')) throw new HttpError(404, '없는 주소입니다.');
     let rel = decodeURIComponent(url.pathname);
@@ -179,10 +198,13 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
     if (!file.startsWith(path.resolve(publicDir) + path.sep)) throw new HttpError(404, '없는 주소입니다.'); // 폴더 밖으로 나가지 못하게
     try {
       if (!(await stat(file)).isFile()) throw new Error('not a file');
-      const body = await readFile(file);
+      let body = await readFile(file);
+      const isPage = path.extname(file) === '.html';
+      if (isPage) body = Buffer.from(await withVersions(body.toString('utf8')));
       res.writeHead(200, {
         'content-type': MIME[path.extname(file)] ?? 'application/octet-stream',
-        'cache-control': 'no-cache',
+        // 페이지는 매번 새로 받고, 지문이 붙은 파일(?v=…)은 내용이 바뀌면 주소가 바뀌니 오래 보관해도 된다
+        'cache-control': isPage ? 'no-store' : url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'no-cache',
         'x-content-type-options': 'nosniff',
       });
       res.end(req.method === 'HEAD' ? undefined : body);

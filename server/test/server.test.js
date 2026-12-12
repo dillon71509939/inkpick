@@ -272,3 +272,25 @@ test('가입 인원 제한: 가득 차면 새 계정은 못 들어오고, 있던
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('웹페이지: CSS·JS 주소에 내용 지문이 붙어, 새 버전을 올리면 예전 파일이 섞이지 않는다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ink-'));
+  const s = await start(path.join(dir, 'a.db'), { publicDir: path.join(import.meta.dirname, '..', 'public') });
+  try {
+    const page = await fetch(s.base + '/');
+    assert.equal(page.headers.get('cache-control'), 'no-store');
+    const html = await page.text();
+    const css = html.match(/href="(style\.css\?v=[0-9a-f]{10})"/);
+    const js = html.match(/src="(app\.js\?v=[0-9a-f]{10})"/);
+    assert.ok(css && js, '지문이 붙은 주소가 있어야 한다');
+    const res = await fetch(`${s.base}/${css[1]}`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('cache-control'), /immutable/);
+    assert.match(await res.text(), /\[hidden\]/);
+    // 폴더 밖의 파일은 주지 않는다
+    assert.equal((await fetch(s.base + '/..%2f..%2fpackage.json')).status, 404);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
