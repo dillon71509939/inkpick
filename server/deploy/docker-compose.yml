@@ -1,19 +1,29 @@
-# NAS에 올리는 예시. 같은 폴더에 .env 파일을 만들어 비밀값을 넣는다(.env는 깃에 올리지 않는다).
+# NAS에 올리는 구성. 같은 폴더에 .env 파일을 만들어 비밀값을 넣는다(.env는 깃에 올리지 않는다).
 #
 #   .env 내용:
-#     SESSION_SECRET=여기에_32자_이상_무작위_글자      ← 터미널에서 `openssl rand -base64 48` 로 만든다
+#     SESSION_SECRET=32자_이상_무작위_글자
 #     GOOGLE_CLIENT_IDS=웹용_클라이언트_ID.apps.googleusercontent.com
 #
-# Cloudflare 터널에는 "memo.도메인 → http://NAS주소:8787" 경로를 하나 추가한다.
+# 바깥에서 들어오는 길:
+#   Cloudflare 터널(cloudflared)과 이 서버가 공용 네트워크 "edge"에 같이 들어 있다.
+#   터널에는 "memo.도메인 → http://inkpick-server:8080" 경로를 하나 둔다.
+#   NAS의 포트는 열지 않는다(집 안 다른 기기에서도 직접 붙을 수 없다).
+#
+# edge 네트워크는 미리 만들어져 있어야 한다. 없으면 이 프로젝트가 켜지지 않는다.
 services:
-  inkpick-server:
+  inkpick-server:   # edge 안에서 이 이름으로 불린다. 다른 프로젝트와 겹치지 않는 이름이어야 한다
     image: ghcr.io/dillon71509939/inkpick-server:latest
     container_name: inkpick-server
     restart: unless-stopped
     env_file: .env
-    ports:
-      - "8787:8080"
     volumes:
       - ./data:/data          # 노트가 들어 있는 DB 파일. 이 폴더를 백업하면 된다
+    networks:
+      - default               # 이 프로젝트의 내부망
+      - edge                  # 터널과 같이 쓰는 공용망
     labels:
       - com.centurylinklabs.watchtower.enable=true   # Watchtower가 새 이미지를 받아 다시 켠다
+
+networks:
+  edge:
+    external: true            # 이 파일이 만들지 않고, 이미 있는 것을 쓴다

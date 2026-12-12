@@ -70,4 +70,4 @@ DEV_LOGIN=1 SESSION_SECRET=아무거나_32자_이상_아무거나_32자_이상 n
 
 ## 배포
 
-`deploy/docker-compose.yml` 참고. 이미지는 `main`에 올라올 때마다 GitHub Actions가 만들어 GHCR에 올린다.
+`deploy/docker-compose.yml` 참고. 터널(cloudflared)과 이 서버를 공용 Docker 네트워크 `edge`에 같이 넣고, 터널 경로는 `http://inkpick-server:8080`으로 둔다. NAS의 포트는 열지 않는다. 이미지는 `main`에 올라올 때마다 GitHub Actions가 만들어 GHCR에 올린다.
