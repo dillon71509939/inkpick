@@ -39,6 +39,8 @@ const state = {
   penWidth: Number(localStorage.getItem('inkpick.penWidth')) || 3,
   drawing: null, // 긋고 있는 획
   query: '',
+  sel: { lines: new Set(), strokes: new Set() }, // 선택 도구로 고른 글 줄(줄 번호)과 획(id)
+  drag: null, // 끌고 있는 것: { kind: 'move' | 'marquee', … }
   doc: (() => { try { return (localStorage.getItem('inkpick.doc') ?? (innerWidth > 1080 ? '1' : '0')) === '1'; } catch { return false; } })(), // 문서를 옆에 펼쳤는가
   filter: 'all', // all | fav | trash | folder:<id>
   undo: [], // 되돌릴 수 있는 일들: { noteId, added: [[id, data]], removed: [[id, data]] }
@@ -497,7 +499,7 @@ const thumbs = new Map();
 function thumbOf(id, note) {
   const strokes = state.strokes.get(id);
   const lines = state.lines.get(id);
-  const key = [strokes?.size || 0, [...(strokes?.keys() || [])].pop() || '', lines?.size || 0, note.rowHeight || 64].join(':');
+  const key = [strokes?.size || 0, [...(strokes?.keys() || [])].pop() || '', lines?.size || 0, note.rowHeight || 64, note.updatedAt || 0].join(':');
   const had = thumbs.get(id);
   if (had?.key === key) return had.canvas;
   const W = 46, H = 60, ratio = 2;
@@ -577,7 +579,22 @@ function renderList() {
       }
       button.append(thumbOf(id, n), t, s, m);
       button.onclick = () => openNote(id);
-      li.append(button);
+      // 노트마다의 메뉴: … 단추를 누르거나 노트를 오른쪽 단추로 누른다
+      const more = document.createElement('button');
+      more.className = 'more';
+      more.textContent = '⋯';
+      more.setAttribute('aria-label', `${n.title || '제목 없는 노트'} 메뉴`);
+      more.title = '노트 메뉴 (오른쪽 단추로 눌러도 됩니다)';
+      more.onclick = (e) => {
+        const r = more.getBoundingClientRect();
+        showNoteMenu(id, r.left, r.bottom + 4);
+        e.stopPropagation();
+      };
+      li.oncontextmenu = (e) => {
+        e.preventDefault();
+        showNoteMenu(id, e.clientX, e.clientY);
+      };
+      li.append(button, more);
       return li;
     }),
   );
@@ -585,6 +602,8 @@ function renderList() {
 
 function openNote(id) {
   state.current = id;
+  clearSel();
+  state.drag = null;
   $('app').dataset.view = id ? 'note' : 'list';
   state.peers.clear();
   renderPeers();
@@ -689,12 +708,30 @@ function drawPaper() {
     const gap = rowH / 2;
     for (let y = gap; y < height; y += gap) for (let x = gap; x < width; x += gap) ctx.fillRect(x - 1, y - 1, 2, 2);
   }
+  // 끌어 옮기는 중인 획은 옮겨질 자리에 흐리게 그린다
+  const [mdx, mdy] = dragDelta();
+  const all = state.strokes.get(id);
+  movingStrokes = mdx || mdy ? { set: new Set([...state.sel.strokes].map((sid) => all?.get(sid)).filter(Boolean)), dx: mdx, dy: mdy } : null;
   // 형광펜을 먼저(글씨 아래에), 그 위에 펜
   for (const s of strokes) if (isHighlighter(s)) drawStroke(s);
   for (const s of strokes) if (!isHighlighter(s)) drawStroke(s);
+  movingStrokes = null;
 }
 
+let movingStrokes = null; // 끄는 중인 획들과 그 거리: { set, dx, dy }
 function drawStroke(s) {
+  if (movingStrokes?.set.has(s)) {
+    const { dx, dy } = movingStrokes;
+    const held = movingStrokes;
+    movingStrokes = null;
+    ctx.save();
+    ctx.translate(dx, dy);
+    ctx.globalAlpha = 0.6;
+    drawStroke(s);
+    ctx.restore();
+    movingStrokes = held;
+    return;
+  }
   const p = s.p;
   if (!p.length) return;
   ctx.strokeStyle = ctx.fillStyle = css(s.c);
@@ -732,6 +769,22 @@ paper.addEventListener('pointerdown', (e) => {
     return void startTyping(x, y);
   }
   paper.setPointerCapture(e.pointerId);
+  if (state.tool === 'select') {
+    // 고른 것 위에서 누르면 옮기기, 글 줄이나 획을 누르면 그것을 골라 바로 옮기기, 빈 곳이면 상자를 그려 여러 개 고르기
+    document.activeElement?.blur?.();
+    const row = hitLine(x, y);
+    const sid = row == null ? hitStroke(x, y) : null;
+    const b = selBounds();
+    const onSel = (row != null && state.sel.lines.has(row)) || (sid && state.sel.strokes.has(sid)) || (b && x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1);
+    if (!onSel) {
+      if (!e.shiftKey) clearSel();
+      if (row != null) state.sel.lines.add(row);
+      else if (sid) state.sel.strokes.add(sid);
+    }
+    state.drag = onSel || row != null || sid ? { kind: 'move', x0: x, y0: y, dx: 0, dy: 0 } : { kind: 'marquee', x0: x, y0: y, x1: x, y1: y, keep: e.shiftKey };
+    renderSel();
+    return void drawPaper();
+  }
   if (state.tool === 'eraser') {
     state.erasing = [];
     return void eraseAt(x, y);
@@ -750,6 +803,12 @@ paper.addEventListener('pointermove', (e) => {
   const [cx, cy] = pointOf(e);
   moveCursor(cx, cy); // 같이 보는 사람들에게 내 커서 자리를 알린다
   if (!paper.hasPointerCapture(e.pointerId)) return;
+  if (state.drag) {
+    if (state.drag.kind === 'move') (state.drag.dx = cx - state.drag.x0), (state.drag.dy = cy - state.drag.y0);
+    else (state.drag.x1 = cx), (state.drag.y1 = cy);
+    renderSel();
+    return void drawPaper();
+  }
   // 브라우저가 한 화면 사이에 모아 둔 점까지 다 받아야 빠르게 쓴 글씨가 각지지 않는다
   for (const ev of e.getCoalescedEvents?.() ?? [e]) {
     const [x, y] = pointOf(ev);
@@ -762,6 +821,7 @@ paper.addEventListener('pointermove', (e) => {
 function endStroke(e) {
   if (!paper.hasPointerCapture(e.pointerId)) return;
   paper.releasePointerCapture(e.pointerId);
+  if (state.drag) return void finishDrag();
   const stroke = state.drawing;
   state.drawing = null;
   if (state.erasing) {
@@ -800,7 +860,170 @@ function eraseAt(x, y) {
   }
 }
 
-// ------------------------------------------------------------------ 실행 취소·다시 실행(획만)
+// ------------------------------------------------------------------ 고르기, 끌어 옮기기
+const round1 = (v) => Math.round(v * 10) / 10;
+
+function clearSel() {
+  state.sel.lines.clear();
+  state.sel.strokes.clear();
+}
+
+/** (x, y)에 있는 키보드 줄의 번호. 없으면 null. */
+function hitLine(x, y) {
+  for (const box of $('typed').children) {
+    if (x >= box.offsetLeft && x <= box.offsetLeft + box.offsetWidth && y >= box.offsetTop && y <= box.offsetTop + box.offsetHeight) return Number(box.dataset.row);
+  }
+  return null;
+}
+
+/** (x, y) 가까이를 지나는 획의 id. 없으면 null. */
+function hitStroke(x, y) {
+  for (const [id, s] of state.strokes.get(state.current) || []) {
+    const reach = 8 + s.w / 2;
+    if (s.p.some((p) => Math.abs(p[0] - x) <= reach && Math.abs(p[1] - y) <= reach)) return id;
+  }
+  return null;
+}
+
+/** 고른 것들을 다 감싸는 네모(종이 좌표). 고른 것이 없으면 null. */
+function selBounds() {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const grow = (ax, ay, bx, by) => ((x0 = Math.min(x0, ax)), (y0 = Math.min(y0, ay)), (x1 = Math.max(x1, bx)), (y1 = Math.max(y1, by)));
+  const strokes = state.strokes.get(state.current);
+  for (const id of state.sel.strokes) {
+    const s = strokes?.get(id);
+    if (!s) continue;
+    for (const p of s.p) grow(p[0] - s.w / 2, p[1] - s.w / 2, p[0] + s.w / 2, p[1] + s.w / 2);
+  }
+  for (const box of $('typed').children) {
+    if (state.sel.lines.has(Number(box.dataset.row))) grow(box.offsetLeft, box.offsetTop, box.offsetLeft + box.offsetWidth, box.offsetTop + box.offsetHeight);
+  }
+  return x0 === Infinity ? null : { x0, y0, x1, y1 };
+}
+
+/** 지금 끌고 있는 거리. 글 줄이 섞여 있으면 위아래는 줄 높이 단위로 맞춘다(글이 줄 위에 앉게). 종이 밖으로는 못 나간다. */
+function dragDelta() {
+  const d = state.drag;
+  if (d?.kind !== 'move') return [0, 0];
+  const rowH = rowHeightOf(state.current);
+  const snap = state.sel.lines.size > 0;
+  const b = selBounds();
+  let dx = d.dx, dy = snap ? Math.round(d.dy / rowH) * rowH : d.dy;
+  if (b) {
+    dx = Math.max(dx, -b.x0);
+    dy = Math.max(dy, snap ? -Math.floor(b.y0 / rowH) * rowH : -b.y0);
+  }
+  return [round1(dx), round1(dy)];
+}
+
+/** 고른 표시(테두리)와 끄는 중의 자리, 고르는 상자를 화면에 반영한다. */
+function renderSel() {
+  const [dx, dy] = dragDelta();
+  for (const box of $('typed').children) {
+    const on = state.sel.lines.has(Number(box.dataset.row));
+    box.classList.toggle('sel', on);
+    box.style.transform = on && (dx || dy) ? `translate(${dx}px, ${dy}px)` : '';
+  }
+  let frame = $('sel-frame');
+  if (!frame) {
+    frame = document.createElement('div');
+    frame.id = 'sel-frame';
+    $('paper-wrap').append(frame);
+  }
+  const d = state.drag;
+  const b = d?.kind === 'marquee' ? { x0: Math.min(d.x0, d.x1), y0: Math.min(d.y0, d.y1), x1: Math.max(d.x0, d.x1), y1: Math.max(d.y0, d.y1) } : selBounds();
+  frame.hidden = !b || state.tool !== 'select' && d?.kind !== 'move';
+  frame.dataset.kind = d?.kind === 'marquee' ? 'marquee' : 'sel';
+  if (b) {
+    const pad = d?.kind === 'marquee' ? 0 : 5;
+    frame.style.left = b.x0 - pad + (d?.kind === 'move' ? dx : 0) + 'px';
+    frame.style.top = b.y0 - pad + (d?.kind === 'move' ? dy : 0) + 'px';
+    frame.style.width = b.x1 - b.x0 + pad * 2 + 'px';
+    frame.style.height = b.y1 - b.y0 + pad * 2 + 'px';
+  }
+}
+
+/** 끌기를 끝낸다: 상자였으면 그 안의 것을 고르고, 옮기기였으면 실제로 옮긴다. */
+function finishDrag() {
+  const d = state.drag;
+  if (!d) return;
+  if (d.kind === 'marquee') {
+    const x0 = Math.min(d.x0, d.x1), x1 = Math.max(d.x0, d.x1), y0 = Math.min(d.y0, d.y1), y1 = Math.max(d.y0, d.y1);
+    if (!d.keep) clearSel();
+    if (x1 - x0 > 3 || y1 - y0 > 3) {
+      for (const box of $('typed').children) {
+        if (box.offsetLeft < x1 && box.offsetLeft + box.offsetWidth > x0 && box.offsetTop < y1 && box.offsetTop + box.offsetHeight > y0) state.sel.lines.add(Number(box.dataset.row));
+      }
+      for (const [id, s] of state.strokes.get(state.current) || []) {
+        if (s.p.some((p) => p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1)) state.sel.strokes.add(id);
+      }
+    }
+    state.drag = null;
+  } else {
+    const [dx, dy] = dragDelta();
+    state.drag = null;
+    if (dx || dy) moveSelection(dx, dy);
+  }
+  renderSel();
+  drawPaper();
+}
+
+/**
+ * 고른 글 줄과 획을 (dx, dy)만큼 옮긴다. [remove]면 옮기지 않고 지운다.
+ * 획은 "추가와 삭제"만 있는 레코드라서, 옮긴 획은 새 id로 다시 만들고 옛것을 지운다.
+ * 글 줄은 줄 번호가 id라서, 다른 줄로 가면 옛 줄을 지우고 새 줄을 만든다.
+ */
+function moveSelection(dx, dy, remove = false) {
+  const noteId = state.current;
+  if (!noteId || !canEdit(noteId)) return;
+  const rowH = rowHeightOf(noteId);
+  const strokes = bucket(state.strokes, noteId);
+  const lines = bucket(state.lines, noteId);
+  const edit = { noteId, added: [], removed: [], lb: [], la: [] };
+  const nextStrokes = new Set();
+  for (const id of state.sel.strokes) {
+    const old = strokes.get(id);
+    if (!old) continue;
+    strokes.delete(id);
+    enqueue({ kind: 'stroke', id, noteId, deleted: true });
+    edit.removed.push([id, old]);
+    if (remove) continue;
+    // 위아래로 옮긴 글씨는 어느 줄의 글씨인지 다시 정해야 하므로 줄 번호(r)를 뗀다. 형광펜 표시는 그대로 둔다
+    const { r, ...rest } = old;
+    const moved = { ...rest, ...(r === DRAWING_ROW || !dy ? (r == null ? {} : { r }) : {}), p: old.p.map(([x, y, t]) => [round1(x + dx), round1(y + dy), t]) };
+    const nid = newId();
+    strokes.set(nid, moved);
+    enqueue({ kind: 'stroke', id: nid, noteId, data: moved });
+    edit.added.push([nid, moved]);
+    nextStrokes.add(nid);
+  }
+  // 글 줄: 먼저 다 들어내고, 위에서부터 새 자리에 놓는다(서로 자리를 바꿔도 겹치지 않게)
+  const picked = [...state.sel.lines].filter((row) => lines.get(row)?.x != null).map((row) => [row, lines.get(row)]);
+  for (const [row, data] of picked) (lines.delete(row), edit.lb.push([row, data]));
+  const nextLines = new Set();
+  if (!remove) {
+    for (const [row, data] of picked.sort((a, b) => a[1].y - b[1].y)) {
+      const moved = { ...data, x: round1(data.x + dx), y: round1(data.y + dy) };
+      let to = dy ? Math.max(0, Math.floor((moved.y + rowH * 0.25) / rowH)) : row;
+      while (lines.has(to)) to++;
+      lines.set(to, moved);
+      edit.la.push([to, moved]);
+      nextLines.add(to);
+    }
+  }
+  for (const [row] of edit.lb) if (!nextLines.has(row)) enqueue({ kind: 'line', id: `${noteId}:${row}`, noteId, deleted: true });
+  for (const [row, data] of edit.la) enqueue({ kind: 'line', id: `${noteId}:${row}`, noteId, data });
+  if (!edit.removed.length && !edit.lb.length) return;
+  state.sel.strokes = nextStrokes;
+  state.sel.lines = nextLines;
+  remember(edit);
+  touchNote(noteId);
+  renderTyped();
+  renderLines();
+  drawPaper();
+}
+
+// ------------------------------------------------------------------ 실행 취소·다시 실행(획, 그리고 옮기거나 지운 글 줄)
 function remember(edit) {
   state.undo.push(edit);
   if (state.undo.length > 200) state.undo.shift();
@@ -831,6 +1054,24 @@ function stepHistory(back) {
     map.set(id, data);
     enqueue({ kind: 'stroke', id, noteId: edit.noteId, data });
   }
+  if (edit.lb) {
+    // 옮기거나 지운 글 줄도 같이 되돌린다
+    const lines = bucket(state.lines, edit.noteId);
+    const lput = back ? edit.lb : edit.la;
+    const ldrop = back ? edit.la : edit.lb;
+    const kept = new Set(lput.map(([row]) => row));
+    for (const [row] of ldrop) {
+      lines.delete(row);
+      if (!kept.has(row)) enqueue({ kind: 'line', id: `${edit.noteId}:${row}`, noteId: edit.noteId, deleted: true });
+    }
+    for (const [row, data] of lput) {
+      lines.set(row, data);
+      enqueue({ kind: 'line', id: `${edit.noteId}:${row}`, noteId: edit.noteId, data });
+    }
+    clearSel();
+    renderTyped();
+    renderLines();
+  }
   to.push(edit);
   touchNote(edit.noteId);
   renderUndo();
@@ -850,6 +1091,7 @@ function renderTyped() {
     if (editing && Number(editing.dataset.row) === row) continue;
     layer.append(typedBox(row, l.x, l.y, l.t || '', rowH));
   }
+  renderSel();
 }
 
 function typedBox(row, x, y, text, rowH) {
@@ -867,19 +1109,61 @@ function typedBox(row, x, y, text, rowH) {
   if (text) mdRender(box, text, (next) => setLineText(state.current, row, next));
   box.setAttribute('aria-label', '키보드로 쓴 줄');
   let timer = null;
+  // 누르고 끌면 옮기고, 그냥 누르면 고친다. (할 일의 네모는 자기가 먼저 처리해서 여기까지 오지 않는다)
+  box.addEventListener('pointerdown', (e) => {
+    if (e.button > 0 || document.activeElement === box || !canEdit(state.current)) return;
+    e.preventDefault(); // 누르자마자 고치기로 들어가지 않게
+    box.setPointerCapture(e.pointerId);
+    const x0 = e.clientX, y0 = e.clientY;
+    const plain = box.className === 'box' && !box.childElementCount;
+    let moved = false;
+    const move = (ev) => {
+      const dx = ev.clientX - x0, dy = ev.clientY - y0;
+      if (!moved && Math.hypot(dx, dy) < 6) return;
+      if (!moved) {
+        moved = true;
+        document.activeElement?.blur?.();
+        // 고른 것들 가운데 하나를 끌면 다 같이, 아니면 이 줄만 옮긴다
+        if (!state.sel.lines.has(row)) (clearSel(), state.sel.lines.add(row));
+        state.drag = { kind: 'move', dx: 0, dy: 0 };
+      }
+      state.drag.dx = dx;
+      state.drag.dy = dy;
+      renderSel();
+      drawPaper();
+    };
+    const up = (ev) => {
+      box.removeEventListener('pointermove', move);
+      box.removeEventListener('pointerup', up);
+      box.removeEventListener('pointercancel', up);
+      if (moved) {
+        finishDrag();
+        // 고르기 도구가 아니면 옮긴 뒤 고른 표시를 남기지 않는다
+        if (state.tool !== 'select') (clearSel(), renderSel());
+        return;
+      }
+      box.focus();
+      // 서식 없는 줄이면 누른 자리에 커서를 둔다
+      const at = plain ? document.caretRangeFromPoint?.(ev.clientX, ev.clientY) : null;
+      if (at && box.contains(at.startContainer)) getSelection().collapse(at.startContainer, at.startOffset);
+    };
+    box.addEventListener('pointermove', move);
+    box.addEventListener('pointerup', up);
+    box.addEventListener('pointercancel', up);
+  });
   box.addEventListener('keydown', (e) => {
     if (e.isComposing) return; // 한글을 조합하는 중의 엔터는 글자 확정이다
     if (e.key === 'Escape') {
       e.preventDefault();
       box.blur();
     } else if (e.key === 'Enter') {
-      // 엔터: 이 줄을 끝내고 바로 아래 줄로. 목록이나 할 일을 쓰던 중이면 같은 기호로 이어 쓴다
+      // 엔터: 이 줄을 끝내고 바로 아래 줄로. 목록이나 할 일을 쓰던 중이면 같은 기호로, 번호 목록이면 다음 번호로 이어 쓴다
       e.preventDefault();
       const raw = box.textContent;
-      const lead = /^(\s*(?:[-*]\s+)?\[[ xX]\]\s+|\s*[-*]\s+)(.*)$/.exec(raw);
+      const next = nextListLead(raw);
       const top = parseFloat(box.style.top);
       box.blur();
-      if (raw.trim() && !(lead && !lead[2].trim())) startTyping(x, top + rowH * 1.25, lead ? lead[1].replace(/\[[xX]\]/, '[ ]') : '');
+      if (raw.trim() && !next?.empty) startTyping(x, top + rowH * 1.25, next?.lead || '');
     }
   });
   // 치는 동안에도 잠깐씩 저장해서 같이 보는 사람에게 바로 보이게 한다
@@ -914,6 +1198,18 @@ function typedBox(row, x, y, text, rowH) {
   return box;
 }
 
+/**
+ * 한 줄을 보고 다음 줄을 무엇으로 시작할지 알려 준다(앱의 util/list_continue.dart와 같은 규칙).
+ * "1. 사과" → "2. ", "- 사과" → "- ", "[x] 사과" → "[ ] ". 목록이 아니면 null. empty는 기호만 있고 내용이 없는 줄.
+ */
+function nextListLead(line) {
+  let m;
+  if ((m = /^(\s*)(\d{1,3})([.)])\s+(.*)$/.exec(line))) return { lead: `${m[1]}${Number(m[2]) + 1}${m[3]} `, empty: !m[4].trim() };
+  if ((m = /^(\s*)((?:[-*]\s+)?)\[[ xX]\]\s+(.*)$/.exec(line))) return { lead: `${m[1]}${m[2]}[ ] `, empty: !m[3].trim() };
+  if ((m = /^(\s*)([-*•])\s+(.*)$/.exec(line))) return { lead: `${m[1]}${m[2]} `, empty: !m[3].trim() };
+  return null;
+}
+
 function startTyping(x, y, lead = '') {
   const rowH = rowHeightOf(state.current);
   const lines = bucket(state.lines, state.current);
@@ -941,7 +1237,7 @@ function saveTyped(box, x, done) {
   const row = Number(box.dataset.row);
   const raw = box.textContent.replace(/\n/g, ' ');
   // 기호만 있고 내용이 없는 줄(엔터로 이어 쓰다 만 "- ")은 빈 줄로 본다
-  const text = done ? (/^(?:[-*]\s*)?(?:\[[ xX]\])?$/.test(raw.trim()) ? '' : raw.trim()) : raw;
+  const text = done ? (/^(?:[-*]\s*)?(?:\[[ xX]\])?$|^\d{1,3}[.)]$/.test(raw.trim()) ? '' : raw.trim()) : raw;
   const lines = bucket(state.lines, noteId);
   const id = `${noteId}:${row}`;
   const old = lines.get(row);
@@ -997,6 +1293,7 @@ function mdParse(text) {
   if ((m = /^(#{1,3})\s+(.+)$/.exec(t))) return { kind: 'h' + m[1].length, body: m[2] };
   if ((m = /^(?:[-*]\s+)?\[([ xX])\]\s*(.*)$/.exec(t))) return { kind: 'check', done: m[1] !== ' ', body: m[2] };
   if ((m = /^[-*•]\s+(.+)$/.exec(t))) return { kind: 'bullet', body: m[1] };
+  if ((m = /^(\d{1,3})[.)]\s+(.+)$/.exec(t))) return { kind: 'num', n: m[1], body: m[2] };
   if ((m = /^>\s?(.+)$/.exec(t))) return { kind: 'quote', body: m[1] };
   return { kind: 'p', body: t };
 }
@@ -1034,7 +1331,7 @@ function mdInline(el, text, dates) {
 
 /** [el]에 한 줄을 서식을 입혀 그린다. [onToggle]이 있으면 할 일의 네모를 눌러 끝냄/안 끝냄을 바꿀 수 있다. */
 function mdRender(el, text, onToggle, dates = false) {
-  const { kind, done, body } = mdParse(text);
+  const { kind, done, body, n } = mdParse(text);
   el.replaceChildren();
   if (kind === 'p') return void mdInline(el, body, dates);
   el.classList.add(kind === 'check' ? 'md-todo' : 'md-' + kind);
@@ -1054,6 +1351,12 @@ function mdRender(el, text, onToggle, dates = false) {
       });
     }
     el.append(check);
+  }
+  if (kind === 'num') {
+    const num = document.createElement('span');
+    num.className = 'md-n';
+    num.textContent = n + '.';
+    el.append(num);
   }
   const span = document.createElement('span');
   span.className = 'md-text';
@@ -1307,7 +1610,7 @@ function renderColors() {
   const hl = state.tool === 'highlighter';
   const colors = hl ? HIGHLIGHTER_COLORS : PEN_COLORS;
   const current = hl ? state.hlColor : state.penColor;
-  $('colors').hidden = state.tool === 'eraser' || state.tool === 'text';
+  $('colors').hidden = state.tool === 'eraser' || state.tool === 'text' || state.tool === 'select';
   $('widths').hidden = state.tool !== 'pen';
   $('gap-style').hidden = $('colors').hidden;
   for (const b of $('widths').children) b.setAttribute('aria-pressed', String(Number(b.dataset.w) === state.penWidth));
@@ -1328,10 +1631,12 @@ function renderColors() {
 }
 
 function setTool(tool) {
+  if (tool !== 'select') clearSel();
   state.tool = tool;
   for (const o of document.querySelectorAll('#tools [data-tool]')) o.setAttribute('aria-pressed', String(o.dataset.tool === tool));
   $('paper-wrap').dataset.tool = tool;
   renderColors();
+  renderSel();
 }
 for (const b of document.querySelectorAll('#tools [data-tool]')) b.onclick = () => setTool(b.dataset.tool);
 
@@ -1412,30 +1717,110 @@ $('title').oninput = () => {
   titleTimer = setTimeout(() => touchNote(id, { title: $('title').value.trim() }), 400); // 글자마다 보내지 않는다
 };
 
-$('delete-note').onclick = () => {
-  const id = state.current;
-  if (!id || !confirm('노트를 휴지통으로 옮길까요? 휴지통에서 30일 안에 되살릴 수 있습니다.')) return;
+/** 즐겨찾기를 켜거나 끈다. */
+function toggleFav(id) {
+  const note = state.notes.get(id);
+  if (!note) return;
+  const { fav, ...rest } = note; // 앱과 같게: 즐겨찾기가 아니면 fav를 아예 적지 않는다
+  state.notes.set(id, rest);
+  touchNote(id, fav ? {} : { fav: true });
+  if (id === state.current) renderNote();
+}
+/** 폴더로 옮긴다. [folderId]가 비어 있으면 폴더에서 뺀다. */
+function moveToFolder(id, folderId) {
+  const note = state.notes.get(id);
+  if (!note) return;
+  const { subject, ...rest } = note;
+  state.notes.set(id, rest);
+  touchNote(id, folderId ? { subject: folderId } : {});
+  if (id === state.current) renderNote();
+}
+function trashNote(id) {
+  if (!state.notes.has(id) || !confirm('노트를 휴지통으로 옮길까요? 휴지통에서 30일 안에 되살릴 수 있습니다.')) return;
   touchNote(id, { trashedAt: Date.now() });
-  openNote(null);
-};
+  if (id === state.current) openNote(null);
+}
+function restoreNote(id) {
+  const note = state.notes.get(id);
+  if (!note) return;
+  const { trashedAt, ...rest } = note;
+  state.notes.set(id, rest);
+  touchNote(id);
+  if (id === state.current) renderNote();
+}
+$('delete-note').onclick = () => state.current && trashNote(state.current);
+
+/** 목록에서 노트 하나에 대해 여는 메뉴. (x, y)는 화면에서의 자리. */
+function showNoteMenu(id, x, y) {
+  const note = state.notes.get(id);
+  const menu = $('note-menu');
+  if (!note) return;
+  const item = (label, run, opts = {}) => {
+    const b = document.createElement('button');
+    b.setAttribute('role', 'menuitem');
+    if (opts.danger) b.className = 'danger';
+    if (opts.checked != null) b.dataset.checked = String(opts.checked);
+    b.textContent = label;
+    b.onclick = () => {
+      menu.hidden = true;
+      run();
+    };
+    return b;
+  };
+  const head = (text) => {
+    const h = document.createElement('h3');
+    h.textContent = text;
+    return h;
+  };
+  const items = [item('열기', () => openNote(id))];
+  if (state.sharedWithMe.has(id)) {
+    // 공유받은 노트는 주인만 정리할 수 있다
+  } else if (note.trashedAt) {
+    items.push(item('되살리기', () => restoreNote(id)));
+  } else {
+    items.push(
+      item(note.fav ? '즐겨찾기에서 빼기' : '즐겨찾기에 넣기', () => toggleFav(id)),
+      item('이름 바꾸기', () => {
+        openNote(id);
+        $('title').focus();
+        $('title').select();
+      }),
+      item('공유', () => {
+        openNote(id);
+        $('open-share').click();
+      }),
+      head('폴더'),
+      ...folderList().map(([fid, f]) => item(f.name || '(이름 없음)', () => moveToFolder(id, fid), { checked: note.subject === fid })),
+      item('폴더 없음', () => moveToFolder(id, ''), { checked: !note.subject || !state.folders.has(note.subject) }),
+      item('휴지통으로 옮기기', () => trashNote(id), { danger: true }),
+    );
+  }
+  menu.replaceChildren(...items);
+  menu.hidden = false;
+  // 화면 밖으로 나가지 않게 자리를 잡는다
+  const w = menu.offsetWidth, h = menu.offsetHeight;
+  menu.style.left = Math.max(8, Math.min(x, innerWidth - w - 8)) + 'px';
+  menu.style.top = Math.max(8, Math.min(y, innerHeight - h - 8)) + 'px';
+  menu.querySelector('button').focus();
+}
+document.addEventListener('pointerdown', (e) => {
+  if (!$('note-menu').hidden && !$('note-menu').contains(e.target)) $('note-menu').hidden = true;
+});
+$('note-menu').addEventListener('keydown', (e) => {
+  const buttons = [...$('note-menu').querySelectorAll('button')];
+  const at = buttons.indexOf(document.activeElement);
+  if (e.key === 'Escape') $('note-menu').hidden = true;
+  else if (e.key === 'ArrowDown') buttons[(at + 1) % buttons.length].focus();
+  else if (e.key === 'ArrowUp') buttons[(at - 1 + buttons.length) % buttons.length].focus();
+  else return;
+  e.preventDefault();
+});
+$('notes').addEventListener('scroll', () => ($('note-menu').hidden = true));
 
 $('back').onclick = () => openNote(null);
 $('search').oninput = (e) => ((state.query = e.target.value), renderList());
-$('fav').onclick = () => {
-  const note = state.notes.get(state.current);
-  if (!note) return;
-  const { fav, ...rest } = note; // 앱과 같게: 즐겨찾기가 아니면 fav를 아예 적지 않는다
-  state.notes.set(state.current, rest);
-  touchNote(state.current, fav ? {} : { fav: true });
-  renderNote();
-};
-$('folder').onchange = (e) => {
-  const note = state.notes.get(state.current);
-  if (!note) return;
-  const { subject, ...rest } = note;
-  state.notes.set(state.current, rest);
-  touchNote(state.current, e.target.value ? { subject: e.target.value } : {});
-};
+$('fav').onclick = () => state.current && toggleFav(state.current);
+$('folder').onchange = (e) => state.current && moveToFolder(state.current, e.target.value);
 $('paper-kind').onchange = (e) => {
   const note = state.notes.get(state.current);
   if (!note) return;
@@ -1444,14 +1829,7 @@ $('paper-kind').onchange = (e) => {
   touchNote(state.current, e.target.value === 'lined' ? {} : { paper: e.target.value });
   drawPaper();
 };
-$('restore').onclick = () => {
-  const note = state.notes.get(state.current);
-  if (!note) return;
-  const { trashedAt, ...rest } = note;
-  state.notes.set(state.current, rest);
-  touchNote(state.current);
-  renderNote();
-};
+$('restore').onclick = () => state.current && restoreNote(state.current);
 $('widths').replaceChildren(
   ...PEN_WIDTHS.map(([w, label]) => {
     const b = document.createElement('button');
@@ -1507,7 +1885,12 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.altKey) return;
   // 글자키. e.code로 본다: 한글 자판 상태여도 같은 자리의 키가 통하게
-  const tool = { KeyP: 'pen', KeyH: 'highlighter', KeyE: 'eraser', KeyT: 'text' }[e.code];
+  // 고른 것이 있으면 Delete로 지우고, Esc로 고르기를 푼다
+  if (state.tool === 'select' && (state.sel.lines.size || state.sel.strokes.size)) {
+    if (e.key === 'Delete' || e.key === 'Backspace') return void (e.preventDefault(), moveSelection(0, 0, true), renderSel());
+    if (e.key === 'Escape') return void (clearSel(), renderSel());
+  }
+  const tool = { KeyP: 'pen', KeyH: 'highlighter', KeyE: 'eraser', KeyT: 'text', KeyV: 'select' }[e.code];
   if (tool && state.current && canEdit(state.current)) setTool(tool);
   else if (e.code === 'KeyD' && state.current) $('toggle-doc').click();
   else if (e.code === 'KeyN') createNote();

@@ -32,6 +32,7 @@ import 'theme.dart';
 import 'widgets/event_editor.dart';
 import 'widgets/ink_canvas.dart';
 import 'widgets/note_menu.dart';
+import 'widgets/pen_tool_button.dart';
 import 'widgets/subject_picker.dart';
 import 'widgets/suggestion_chip.dart';
 
@@ -630,69 +631,30 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     });
   }
 
-  /// 색을 고르는 창. [highlighter]가 true면 형광펜 색, 아니면 펜 색.
-  /// 펜과 형광펜을 한 창에 같이 두지 않는다(펜을 고르려다 형광펜이 눌리지 않게).
-  Future<void> _chooseColor({required bool highlighter}) async {
-    Widget dot(int color, bool selected, VoidCallback onTap) {
-      return Semantics(
-        button: true,
-        selected: selected,
-        child: InkWell(
-          customBorder: CircleBorder(),
-          onTap: onTap,
-          child: Container(
-            margin: EdgeInsets.all(6),
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              // 형광펜은 종이 위에서의 색을 보여 주려고 종이 색에 겹쳐 칠한다
-              color: highlighter ? Color.alphaBlend(Color(color), kNotePaper) : Color(displayInk(color)),
-              shape: highlighter ? BoxShape.rectangle : BoxShape.circle,
-              borderRadius: highlighter ? BorderRadius.circular(10) : null,
-              border: Border.all(color: selected ? Color(0xFFFFB300) : kRule, width: selected ? 3.5 : 1),
-            ),
-          ),
-        ),
-      );
-    }
+  // 펜·형광펜 버튼의 자리. 색 목록을 그 버튼 바로 아래에 내려 붙이려고 쓴다
+  final GlobalKey _penButtonKey = GlobalKey();
+  final GlobalKey _highlighterButtonKey = GlobalKey();
 
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      backgroundColor: kCard,
-      builder: (BuildContext ctx) => SafeArea(
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(highlighter ? '형광펜 색' : '펜 색', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
-              Wrap(
-                children: [
-                  if (highlighter)
-                    for (final c in kHighlighterColors)
-                      dot(c, _highlighterColor == c, () {
-                        Navigator.of(ctx).pop();
-                        _useHighlighter(c);
-                      })
-                  else
-                    for (final c in kPenColors)
-                      dot(c, _penColor == c, () {
-                        Navigator.of(ctx).pop();
-                        _usePen(c);
-                      }),
-                ],
-              ),
-              if (highlighter) ...[
-                SizedBox(height: 6),
-                Text('형광펜으로 그은 선은 글씨로 인식하지 않습니다.', style: TextStyle(fontSize: 12, color: kMuted)),
-              ],
-            ],
-          ),
-        ),
-      ),
+  /// 색 고르기: 누른 버튼 바로 아래로 색 목록이 내려온다. [highlighter]가 true면 형광펜 색, 아니면 펜 색.
+  /// 펜과 형광펜의 색을 한 목록에 같이 두지 않는다(펜을 고르려다 형광펜이 눌리지 않게).
+  Future<void> _chooseColor({required bool highlighter}) async {
+    final anchor = (highlighter ? _highlighterButtonKey : _penButtonKey).currentContext;
+    if (anchor == null) return;
+    final picked = await showColorDropdown(
+      anchor: anchor,
+      colors: highlighter ? kHighlighterColors : kPenColors,
+      selected: highlighter ? _highlighterColor : _penColor,
+      // 형광펜은 종이 위에서의 색을 보여 주려고 종이 색에 겹쳐 칠한다
+      swatch: (int c) => highlighter ? Color.alphaBlend(Color(c), kNotePaper) : Color(displayInk(c)),
+      square: highlighter,
+      note: highlighter ? '형광펜으로 그은 선은 글씨로 인식하지 않습니다.' : null,
     );
+    if (picked == null || !mounted) return;
+    if (highlighter) {
+      _useHighlighter(picked);
+    } else {
+      _usePen(picked);
+    }
   }
 
   bool get _penActive => !_eraser && !_highlighter && !_typing;
@@ -1897,37 +1859,23 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  // 펜: 지금 펜 색의 동그라미. 누르면 바로 펜이 되고, 펜인 상태에서 한 번 더 누르면 색을 고른다
-                  Tooltip(
-                    message: _penActive ? '펜 색 고르기' : '펜',
-                    child: InkWell(
-                      customBorder: CircleBorder(),
-                      onTap: _onPenButton,
-                      child: Container(
-                        margin: EdgeInsets.symmetric(horizontal: 6),
-                        width: 30,
-                        height: 30,
-                        decoration: BoxDecoration(
-                          color: Color(displayInk(_penColor)),
-                          shape: BoxShape.circle,
-                          border: Border.all(color: _penActive ? Color(0xFFFFB300) : kCard, width: 3),
-                        ),
-                        child: Icon(
-                          _penActive ? Icons.arrow_drop_down : Icons.edit,
-                          color: AppColors.dark && displayInk(_penColor) != _penColor ? Colors.black : Colors.white,
-                          size: _penActive ? 18 : 14,
-                        ),
-                      ),
-                    ),
+                  // 펜: 펜 모양 그림(몸통이 지금 펜 색). 누르면 바로 펜이 되고, 펜인 상태에서 한 번 더 누르면 색 목록이 내려온다
+                  PenToolButton(
+                    key: _penButtonKey,
+                    marker: false,
+                    color: Color(displayInk(_penColor)),
+                    active: _penActive,
+                    tooltip: _penActive ? '펜 색 고르기' : '펜',
+                    onTap: _onPenButton,
                   ),
-                  // 형광펜: 펜과 따로 있는 버튼. 누르면 바로 형광펜, 형광펜인 상태에서 한 번 더 누르면 색을 고른다
-                  IconButton(
+                  // 형광펜: 펜과 따로 있는, 끝이 납작한 색 펜 그림. 동작은 펜과 같다
+                  PenToolButton(
+                    key: _highlighterButtonKey,
+                    marker: true,
+                    color: Color(_highlighterColor | 0xFF000000),
+                    active: _highlighterActive,
                     tooltip: _highlighterActive ? '형광펜 색 고르기' : '형광펜',
-                    visualDensity: VisualDensity.compact,
-                    isSelected: _highlighterActive,
-                    icon: Icon(Icons.border_color_outlined),
-                    selectedIcon: Icon(Icons.border_color, color: Color(_highlighterColor | 0xFF000000)),
-                    onPressed: _onHighlighterButton,
+                    onTap: _onHighlighterButton,
                   ),
                   IconButton(
                     tooltip: '펜 굵기',
@@ -2193,6 +2141,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
               maxLines: null,
               keyboardType: TextInputType.multiline,
               textInputAction: TextInputAction.newline,
+              // "1. …"이나 "- …", "[ ] …"를 쓰다가 줄을 바꾸면 다음 줄에 기호를 미리 넣어 준다
+              inputFormatters: [ListContinueFormatter()],
               decoration: InputDecoration(
                 isCollapsed: true,
                 border: InputBorder.none,

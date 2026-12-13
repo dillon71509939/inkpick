@@ -161,6 +161,7 @@
             <button data-tool="highlighter" aria-pressed="false" aria-label="형광펜" title="형광펜 (H)"><svg viewBox="0 0 24 24"><path d="M9 14l-3 3v3h3l3-3"/><path d="M9 14l7.5-8.5a2 2 0 013 0l0 0a2 2 0 010 3L12 17z"/><path d="M14 21h6"/></svg></button>
             <button data-tool="eraser" aria-pressed="false" aria-label="지우개" title="지우개 (E)"><svg viewBox="0 0 24 24"><path d="M8 20l-4.5-4.5a2 2 0 010-3L13 3a2 2 0 013 0l5 5a2 2 0 010 3l-9 9z"/><path d="M8.5 7.5l8 8"/><path d="M8 20h12"/></svg></button>
             <button data-tool="text" aria-pressed="false" aria-label="글자" title="키보드로 쓰기 (T)"><svg viewBox="0 0 24 24"><path d="M5 6V4h14v2"/><path d="M12 4v16"/><path d="M9 20h6"/></svg></button>
+            <button data-tool="select" aria-pressed="false" aria-label="고르기" title="고르기: 끌어서 옮기기 (V)"><svg viewBox="0 0 24 24"><path d="M4 4h3M10 4h4M17 4h3v3M20 10v3M4 7v3M4 13v4M4 20h3M10 20h3" /><path d="M13 12l8 3.2-3.4 1.4L16.2 20z"/></svg></button>
             <span class="gap" id="gap-style"></span>
             <span id="colors"></span>
             <span id="widths" role="group" aria-label="펜 굵기"></span>
@@ -189,6 +190,8 @@
     </div>
   </section>
 </div>
+<!-- 목록의 노트 하나에 대한 메뉴(… 단추, 오른쪽 단추) -->
+<div id="note-menu" class="pop" role="menu" hidden></div>
 <!-- 도움말 창 -->
 <dialog id="help" aria-labelledby="help-title">
   <form method="dialog" class="dialog-head">
@@ -197,15 +200,19 @@
   </form>
   <section>
     <h3>글자키</h3>
-    <p class="hint"><kbd>P</kbd> 펜 &nbsp; <kbd>H</kbd> 형광펜 &nbsp; <kbd>E</kbd> 지우개 &nbsp; <kbd>T</kbd> 키보드로 쓰기<br>
+    <p class="hint"><kbd>P</kbd> 펜 &nbsp; <kbd>H</kbd> 형광펜 &nbsp; <kbd>E</kbd> 지우개 &nbsp; <kbd>T</kbd> 키보드로 쓰기 &nbsp; <kbd>V</kbd> 고르기<br>
       <kbd>D</kbd> 문서 펼치기 &nbsp; <kbd>N</kbd> 새 노트 &nbsp; <kbd>/</kbd> 찾기 &nbsp; <kbd>Ctrl</kbd>+<kbd>Z</kbd> 실행 취소</p>
   </section>
   <section>
     <h3>키보드로 쓸 때의 서식</h3>
-    <p class="hint"><kbd>#</kbd> 큰 제목 &nbsp; <kbd>##</kbd> 작은 제목 &nbsp; <kbd>-</kbd> 목록 &nbsp; <kbd>&gt;</kbd> 인용<br>
+    <p class="hint"><kbd>#</kbd> 큰 제목 &nbsp; <kbd>##</kbd> 작은 제목 &nbsp; <kbd>-</kbd> 목록 &nbsp; <kbd>1.</kbd> 번호 목록 &nbsp; <kbd>&gt;</kbd> 인용<br>
       <kbd>[ ]</kbd> 할 일 (네모를 누르면 끝낸 일이 됩니다)<br>
       <kbd>**굵게**</kbd> &nbsp; <kbd>`코드`</kbd><br>
       줄을 다 쓰고 <kbd>Enter</kbd>를 누르면 다음 줄로 넘어갑니다. 서식 기호는 그 줄을 고칠 때만 보입니다.</p>
+  </section>
+  <section>
+    <h3>옮기기</h3>
+    <p class="hint">키보드로 쓴 줄은 누른 채 끌면 옮겨집니다. <kbd>V</kbd>(고르기)에서는 빈 곳을 끌어 상자를 그리면 그 안의 글과 필기가 한꺼번에 골라지고, 고른 것을 끌면 같이 옮겨집니다. <kbd>Delete</kbd>로 지우고 <kbd>Ctrl</kbd>+<kbd>Z</kbd>로 되돌립니다.</p>
   </section>
   <section>
     <h3>앱과 웹이 나눠 하는 일</h3>
