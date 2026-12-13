@@ -18,6 +18,16 @@ void main() {
   ParseResult p(String s, {DateTime? at}) => parser.parse(s, now: at ?? now);
 
   group('상대 날짜', () {
+    test('내일모래(오타)도 모레로 읽는다', () {
+      for (final text in <String>['내일모래 시험 2시', '내일 모래 시험 2시', '낼모레 시험 2시', '내일모레 시험 2시']) {
+        final r = p(text);
+        expect(r.date, DateTime(2026, 11, 14, 14), reason: text);
+        expect(r.type, EventType.exam, reason: text);
+        expect(r.subjectHint, isNull, reason: text);
+      }
+      expect(p('내일 시험 2시').date, DateTime(2026, 11, 13, 14));
+      expect(p('모래 놀이').date, isNull); // 혼자 쓴 "모래"는 날짜가 아니다
+    });
     test('담주 수 데구 과제', () {
       final r = p('담주 수 데구 과제');
       expect(r.date, DateTime(2026, 11, 18));
