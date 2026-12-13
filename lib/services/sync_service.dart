@@ -40,6 +40,91 @@ class SyncStatus {
       );
 }
 
+/// 남이 나와 공유한 노트의 정보
+class SharedNote {
+  final String role; // 'edit' | 'view'
+  final String ownerName;
+  final String ownerEmail;
+  const SharedNote({required this.role, required this.ownerName, required this.ownerEmail});
+
+  bool get canEdit => role != 'view';
+  String get owner => ownerName.isNotEmpty ? ownerName : ownerEmail;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{'role': role, 'name': ownerName, 'email': ownerEmail};
+  factory SharedNote.fromJson(Map<String, dynamic> j) => SharedNote(
+        role: (j['role'] as String?) ?? 'edit',
+        ownerName: (j['name'] as String?) ?? '',
+        ownerEmail: (j['email'] as String?) ?? '',
+      );
+}
+
+/// 같은 노트를 지금 보고 있는 다른 사람(다른 기기)
+class Peer {
+  final int id; // 연결 번호(한 사람이 기기 둘로 보면 둘로 온다)
+  final String name;
+  final String email;
+  final double? x; // 종이 위의 커서 자리. 없으면 null
+  final double? y;
+  final bool typing;
+  const Peer({required this.id, required this.name, required this.email, this.x, this.y, this.typing = false});
+
+  String get label => name.isNotEmpty ? name : email;
+}
+
+/// 노트의 공유 설정(공유 창에 보여 준다)
+class ShareInfo {
+  final String role; // 내 권한: 'owner' | 'edit' | 'view'
+  final String ownerName;
+  final String ownerEmail;
+  final bool linkOn;
+  final String linkRole;
+  final String linkToken; // 주인에게만 온다
+  final List<({String email, String name, String role, bool joined})> members;
+  const ShareInfo({
+    required this.role,
+    required this.ownerName,
+    required this.ownerEmail,
+    required this.linkOn,
+    required this.linkRole,
+    required this.linkToken,
+    required this.members,
+  });
+
+  bool get isOwner => role == 'owner';
+  String get linkUrl => linkToken.isEmpty ? '' : '$kSyncServer/?join=$linkToken';
+
+  factory ShareInfo.fromJson(Map<String, dynamic> j) {
+    final owner = Map<String, dynamic>.from((j['owner'] as Map?) ?? const <String, dynamic>{});
+    final link = Map<String, dynamic>.from((j['link'] as Map?) ?? const <String, dynamic>{});
+    return ShareInfo(
+      role: (j['role'] as String?) ?? 'view',
+      ownerName: (owner['name'] as String?) ?? '',
+      ownerEmail: (owner['email'] as String?) ?? '',
+      linkOn: link['on'] == true,
+      linkRole: (link['role'] as String?) ?? 'edit',
+      linkToken: (link['token'] as String?) ?? '',
+      members: [
+        for (final m in (j['members'] as List? ?? const <Object?>[]))
+          (
+            email: ((m as Map)['email'] as String?) ?? '',
+            name: (m['name'] as String?) ?? '',
+            role: (m['role'] as String?) ?? 'edit',
+            joined: m['joined'] == true,
+          )
+      ],
+    );
+  }
+}
+
+/// 초대 링크나 그 안의 글자에서 토큰만 꺼낸다. "https://…/?join=abc" → "abc", "abc" → "abc"
+String joinTokenOf(String input) {
+  final text = input.trim();
+  final at = text.indexOf('join=');
+  final token = at < 0 ? text : text.substring(at + 5);
+  final end = token.indexOf(RegExp(r'[&#\s]'));
+  return end < 0 ? token : token.substring(0, end);
+}
+
 /// 서버가 거절했을 때(상태 번호와 서버가 준 말)
 class SyncHttpException implements Exception {
   final int status;
@@ -70,6 +155,25 @@ class SyncService {
   int _retry = 0;
   bool _googleReady = false;
 
+  /// 남이 나와 공유한 노트(uid → 권한과 주인), 내가 공유한 노트의 uid. 서버가 받을 때마다 통째로 알려 준다.
+  Map<String, SharedNote> _sharedWithMe = <String, SharedNote>{};
+  Set<String> _sharedByMe = <String>{};
+
+  /// 공유 상태가 바뀔 때마다 1씩 오른다(목록의 "공유" 표시, 필기 화면의 권한이 이것을 본다).
+  final ValueNotifier<int> sharesRevision = ValueNotifier<int>(0);
+
+  /// 열려 있는 노트를 같이 보고 있는 사람들
+  final ValueNotifier<List<Peer>> peers = ValueNotifier<List<Peer>>(const <Peer>[]);
+  final Map<int, Peer> _peers = <int, Peer>{};
+  String? _presenceNote; // 내가 지금 보고 있다고 알린 노트
+
+  /// 키보드로 쓴 줄을 고칠 때, 고치기 전에 보던 글(레코드 id → 글). 올릴 때 같이 보내면
+  /// 그 사이 다른 사람이 같은 줄을 고쳤어도 서버가 둘을 합친다. 올린 뒤에는 지운다.
+  final Map<String, String> _lineBase = <String, String>{};
+
+  /// 공유가 끝났는데 화면에 열려 있어서 아직 못 지운 노트. 닫히면 지운다. 그동안은 올리지 않는다.
+  final Set<String> _orphaned = <String>{};
+
   /// 필기 화면에 열려 있는 노트(uid → 화면이 들고 있는 바로 그 노트, 바뀌었을 때 부를 함수).
   /// 서버에서 온 변경을 DB에만 적으면 화면이 예전 내용으로 덮어써 버리므로, 화면의 노트에 직접 반영한다.
   final Map<String, ({Note note, void Function() onChange})> _open = <String, ({Note note, void Function() onChange})>{};
@@ -86,6 +190,7 @@ class SyncService {
     }
     _device = device;
     _db.onLocalChange = poke;
+    _loadShares(await _db.getSetting('sync_shares'));
     if (_token.isNotEmpty) {
       status.value = SyncStatus(signedIn: true, email: (await _db.getSetting('sync_email')) ?? '');
       poke(Duration.zero);
@@ -111,6 +216,9 @@ class SyncService {
       final email = (user['email'] as String?) ?? '';
       // 다른 계정으로 바꿔 들어왔으면 처음부터 다시 맞춘다
       if (email != (await _db.getSetting('sync_email'))) {
+        _sharedWithMe = <String, SharedNote>{};
+        _sharedByMe = <String>{};
+        await _db.setSetting('sync_shares', '');
         await _db.clearShadow();
         _since = 0;
         await _db.setSetting('sync_since', '0');
@@ -141,6 +249,8 @@ class SyncService {
     _reconnect?.cancel();
     await _socket?.close();
     _socket = null;
+    _peers.clear();
+    peers.value = const <Peer>[];
     await _db.setSetting('sync_token', '');
     status.value = const SyncStatus();
     try {
@@ -151,9 +261,206 @@ class SyncService {
   }
 
   // ------------------------------------------------------------ 필기 화면과의 약속
-  void attach(Note note, void Function() onChange) => _open[note.uid] = (note: note, onChange: onChange);
+  void attach(Note note, void Function() onChange) {
+    _open[note.uid] = (note: note, onChange: onChange);
+    _setPresence(note.uid);
+  }
 
-  void detach(Note note) => _open.remove(note.uid);
+  void detach(Note note) {
+    _open.remove(note.uid);
+    if (_presenceNote == note.uid) _setPresence(null);
+    // 공유가 끝난 노트였으면 이제 기기에서 치운다
+    if (_orphaned.contains(note.uid)) unawaited(_dropLocal(note.uid));
+  }
+
+  // ------------------------------------------------------------ 공유
+  /// 남이 나와 공유한 노트면 그 정보, 내 노트면 null
+  SharedNote? sharedWithMe(String uid) => _sharedWithMe[uid];
+
+  /// 공유 중인 노트인가(내가 공유했거나 공유받았거나)
+  bool isShared(String uid) => _sharedWithMe.containsKey(uid) || _sharedByMe.contains(uid);
+
+  /// 공유가 끝나서 곧 치워질 노트인가(화면에 열려 있는 동안만 참)
+  bool isOrphaned(String uid) => _orphaned.contains(uid);
+
+  /// 키보드로 쓴 줄을 고치기 전의 글을 알려 둔다(필기 화면이 입력 칸을 닫을 때 부른다).
+  void rememberLineBase(String noteUid, int row, String before) {
+    _lineBase.putIfAbsent(lineRecordId(noteUid, row), () => before);
+  }
+
+  Future<ShareInfo> shareInfo(String uid) async => ShareInfo.fromJson(await _request('GET', '/api/notes/$uid/share'));
+
+  /// 초대 링크를 켜거나 끄고 권한을 정한다. [renew]면 새 링크를 만든다.
+  Future<ShareInfo> setLink(String uid, {required bool on, String? role, bool renew = false}) async {
+    final info = ShareInfo.fromJson(await _request('POST', '/api/notes/$uid/share', body: <String, dynamic>{
+      'on': on,
+      if (role != null) 'role': role,
+      if (renew) 'renew': true,
+    }));
+    poke(Duration.zero);
+    return info;
+  }
+
+  /// 이메일로 초대하거나, 이미 있는 사람의 권한을 바꾼다.
+  Future<ShareInfo> invite(String uid, String email, String role) async {
+    final info = ShareInfo.fromJson(
+      await _request('POST', '/api/notes/$uid/members', body: <String, dynamic>{'email': email, 'role': role}),
+    );
+    poke(Duration.zero);
+    return info;
+  }
+
+  /// 내보낸다(주인). 돌려주는 값은 바뀐 공유 설정.
+  Future<ShareInfo> removeMember(String uid, String email) async {
+    final info = ShareInfo.fromJson(await _request('DELETE', '/api/notes/$uid/members', body: <String, dynamic>{'email': email}));
+    poke(Duration.zero);
+    return info;
+  }
+
+  /// 공유받은 노트에서 나간다. 기기에서도 치운다.
+  Future<void> leave(String uid) async {
+    await _request('DELETE', '/api/notes/$uid/members', body: <String, dynamic>{'email': status.value.email});
+    _sharedWithMe.remove(uid);
+    await _saveShares();
+    if (_open.containsKey(uid)) {
+      _orphaned.add(uid);
+    } else {
+      await _dropLocal(uid);
+    }
+    sharesRevision.value++;
+  }
+
+  /// 초대 링크(또는 그 안의 글자)로 노트에 들어간다. 잘되면 null, 아니면 보여 줄 말.
+  Future<String?> join(String link) async {
+    final token = joinTokenOf(link);
+    if (token.length < 16) return '초대 링크를 확인해 주세요.';
+    try {
+      await _request('POST', '/api/join', body: <String, dynamic>{'token': token});
+      await sync();
+      return null;
+    } on SyncHttpException catch (e) {
+      return e.message;
+    } catch (_) {
+      return '서버에 연결하지 못했습니다.';
+    }
+  }
+
+  void _loadShares(String? saved) {
+    if (saved == null || saved.isEmpty) return;
+    try {
+      final j = Map<String, dynamic>.from(jsonDecode(saved) as Map);
+      _sharedWithMe = <String, SharedNote>{
+        for (final e in Map<String, dynamic>.from(j['withMe'] as Map).entries)
+          e.key: SharedNote.fromJson(Map<String, dynamic>.from(e.value as Map))
+      };
+      _sharedByMe = <String>{for (final v in (j['byMe'] as List? ?? const <Object?>[])) v as String};
+    } catch (_) {
+      // 저장해 둔 값이 깨졌으면 다음 동기화 때 서버에서 다시 받는다
+    }
+  }
+
+  Future<void> _saveShares() => _db.setSetting(
+        'sync_shares',
+        jsonEncode(<String, dynamic>{
+          'withMe': <String, dynamic>{for (final e in _sharedWithMe.entries) e.key: e.value.toJson()},
+          'byMe': _sharedByMe.toList(),
+        }),
+      );
+
+  /// 서버가 알려 준 공유 상태를 반영한다. 더는 공유받지 않는 노트는 기기에서 치운다.
+  Future<void> _applyShares(Map<String, dynamic> shares) async {
+    final withMe = <String, SharedNote>{};
+    for (final v in (shares['withMe'] as List? ?? const <Object?>[])) {
+      final m = Map<String, dynamic>.from(v as Map);
+      final owner = Map<String, dynamic>.from((m['owner'] as Map?) ?? const <String, dynamic>{});
+      withMe[m['noteId'] as String] = SharedNote(
+        role: (m['role'] as String?) ?? 'edit',
+        ownerName: (owner['name'] as String?) ?? '',
+        ownerEmail: (owner['email'] as String?) ?? '',
+      );
+    }
+    final byMe = <String>{for (final v in (shares['byMe'] as List? ?? const <Object?>[])) (v as Map)['noteId'] as String};
+    final gone = <String>[for (final uid in _sharedWithMe.keys) if (!withMe.containsKey(uid)) uid];
+    final changed = gone.isNotEmpty ||
+        withMe.length != _sharedWithMe.length ||
+        byMe.length != _sharedByMe.length ||
+        !byMe.containsAll(_sharedByMe) ||
+        withMe.entries.any((e) => _sharedWithMe[e.key]?.role != e.value.role);
+    _sharedWithMe = withMe;
+    _sharedByMe = byMe;
+    for (final uid in gone) {
+      final open = _open[uid];
+      if (open != null) {
+        _orphaned.add(uid); // 열려 있으면 닫힐 때 치운다
+        open.onChange();
+      } else {
+        await _dropLocal(uid);
+      }
+    }
+    if (changed) {
+      await _saveShares();
+      sharesRevision.value++;
+      if (gone.isNotEmpty) revision.value++;
+    }
+  }
+
+  /// 공유가 끝난 노트를 기기에서 지운다. 서버에는 아무것도 보내지 않는다(주인의 노트는 그대로다).
+  Future<void> _dropLocal(String uid) async {
+    _orphaned.remove(uid);
+    final note = await _db.noteByUid(uid);
+    final id = note?.id;
+    if (id != null) await _db.deleteFromSync(noteId: id);
+    final shadow = await _db.shadow();
+    await _db.updateShadow(
+      set: const [],
+      remove: [
+        for (final e in shadow.entries)
+          if (e.key == 'note/$uid' || e.value.noteUid == uid) e.key
+      ],
+    );
+    revision.value++;
+  }
+
+  // ------------------------------------------------------------ 같이 보는 사람
+  void _send(Map<String, dynamic> message) {
+    try {
+      _socket?.add(jsonEncode(message));
+    } catch (_) {
+      // 끊긴 연결이면 다시 붙을 때 알린다
+    }
+  }
+
+  void _setPresence(String? uid) {
+    _presenceNote = uid;
+    _peers.clear();
+    peers.value = const <Peer>[];
+    _send(<String, dynamic>{'type': 'presence', 'note': uid});
+  }
+
+  /// 내 펜(커서)이 종이의 어디에 있는지 같이 보는 사람들에게 알린다.
+  void sendCursor(String uid, double x, double y, {bool typing = false}) {
+    if (_presenceNote != uid) return;
+    _send(<String, dynamic>{'type': 'presence', 'note': uid, 'x': x, 'y': y, 'typing': typing});
+  }
+
+  void _onPresence(Map<String, dynamic> m) {
+    final id = (m['id'] as num?)?.toInt();
+    if (id == null) return;
+    if (m['gone'] == true || m['note'] != _presenceNote) {
+      _peers.remove(id);
+    } else {
+      final user = Map<String, dynamic>.from((m['user'] as Map?) ?? const <String, dynamic>{});
+      _peers[id] = Peer(
+        id: id,
+        name: (user['name'] as String?) ?? '',
+        email: (user['email'] as String?) ?? '',
+        x: (m['x'] as num?)?.toDouble(),
+        y: (m['y'] as num?)?.toDouble(),
+        typing: m['typing'] == true,
+      );
+    }
+    peers.value = _peers.values.toList();
+  }
 
   // ------------------------------------------------------------ 돌리기
   /// "맞출 것이 생겼다". 잠깐 모았다가 한 번에 돈다.
@@ -205,13 +512,53 @@ class SyncService {
       for (final s in subjects) folderRecord(s),
       for (final n in await _db.allNotes()) ...noteRecords(n, n.subjectId == null ? null : uidOfFolder[n.subjectId]),
     ];
-    final changes = changesToPush(local, await _db.shadow());
+    final shadow = await _db.shadow();
+    var changes = changesToPush(local, shadow);
+    // 공유받은 노트를 이 기기에서 지웠으면: 서버에 "지웠다"를 보내지 않고(주인의 노트가 지워지면 안 된다) 그 노트에서 나간다
+    final leaving = <String>{
+      for (final uid in _sharedWithMe.keys)
+        if (shadow.containsKey('note/$uid') && changes.any((SyncRecord r) => r.kind == 'note' && r.id == uid && r.deleted)) uid
+    };
+    for (final uid in leaving) {
+      try {
+        await _request('DELETE', '/api/notes/$uid/members', body: <String, dynamic>{'email': status.value.email});
+      } on SyncHttpException catch (_) {
+        // 이미 내보내졌거나 노트가 없어졌다: 어느 쪽이든 기기에서는 치운다
+      }
+      _sharedWithMe.remove(uid);
+      await _dropLocal(uid);
+    }
+    if (leaving.isNotEmpty) {
+      await _saveShares();
+      sharesRevision.value++;
+    }
+    // 올리지 않는 것: 방금 나간 노트, 공유가 끝난 노트, 보기만 할 수 있는 노트
+    bool skip(SyncRecord r) {
+      final uid = r.kind == 'note' ? r.id : r.noteId;
+      if (uid == null) return false;
+      return leaving.contains(uid) || _orphaned.contains(uid) || _sharedWithMe[uid]?.canEdit == false;
+    }
+
+    changes = <SyncRecord>[
+      for (final r in changes)
+        if (!skip(r)) r
+    ];
     for (var i = 0; i < changes.length; i += 400) {
       final batch = changes.sublist(i, i + 400 > changes.length ? changes.length : i + 400);
       await _request('POST', '/api/sync', body: <String, dynamic>{
         'device': _device,
-        'records': <Map<String, dynamic>>[for (final r in batch) r.toJson()],
+        'records': <Map<String, dynamic>>[
+          for (final r in batch)
+            <String, dynamic>{
+              ...r.toJson(),
+              // 고치기 전에 보던 글을 같이 보낸다: 그 사이 다른 사람이 같은 줄을 고쳤으면 서버가 합친다
+              if (r.kind == 'line' && !r.deleted && _lineBase.containsKey(r.id)) 'base': _lineBase[r.id],
+            }
+        ],
       });
+      for (final r in batch) {
+        _lineBase.remove(r.id);
+      }
       // 서버가 받았다고 한 것만 그림자에 적는다(중간에 끊기면 다음에 나머지를 다시 올린다)
       await _db.updateShadow(
         set: [
@@ -236,6 +583,8 @@ class SyncService {
         if (r.seq > _since) _since = r.seq;
       }
       await _db.setSetting('sync_since', '$_since');
+      final shares = res['shares'];
+      if (shares is Map) await _applyShares(Map<String, dynamic>.from(shares));
       if (res['more'] != true) break;
     }
   }
@@ -379,10 +728,20 @@ class SyncService {
       socket.pingInterval = const Duration(seconds: 25);
       _socket = socket;
       _retry = 0;
+      // 다시 붙었으면 지금 보고 있는 노트를 다시 알린다
+      if (_presenceNote != null) _send(<String, dynamic>{'type': 'presence', 'note': _presenceNote});
       socket.listen(
         (Object? message) {
           try {
             final m = Map<String, dynamic>.from(jsonDecode(message as String) as Map);
+            if (m['type'] == 'presence') {
+              _onPresence(m);
+              return;
+            }
+            if (m['type'] == 'shares') {
+              poke(const Duration(milliseconds: 200)); // 초대받았거나, 내보내졌거나, 누가 들어왔다
+              return;
+            }
             final latest = (m['latest'] as num?)?.toInt() ?? 0;
             if (latest > _since && m['device'] != _device) poke(const Duration(milliseconds: 200));
           } catch (_) {
@@ -401,6 +760,8 @@ class SyncService {
   /// 연결이 끊겼다: 간격을 늘려 가며 다시 붙는다(최대 1분).
   void _lost() {
     _socket = null;
+    _peers.clear();
+    peers.value = const <Peer>[];
     if (!signedIn) return;
     final wait = Duration(seconds: _retry >= 6 ? 60 : (1 << _retry));
     _retry++;

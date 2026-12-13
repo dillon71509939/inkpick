@@ -473,6 +473,22 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  Future<void> _joinByLink() async {
+    final link = await _askString(
+      title: '초대 링크',
+      initial: '',
+      hint: 'https://memo.eskr.co.kr/?join=…',
+      help: '다른 사람이 보낸 공유 링크를 붙여 넣습니다.',
+      pasteButton: true,
+    );
+    if (link == null || link.trim().isEmpty || !mounted) return;
+    final error = await SyncService.instance.join(link);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(error ?? '노트에 들어갔습니다. 노트 탭에서 확인하세요.')),
+    );
+  }
+
   Future<void> _signOut() async {
     final ok = await showDialog<bool>(
       context: context,
@@ -530,6 +546,12 @@ class _SettingsPageState extends State<SettingsPage> {
                   ? SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5))
                   : Icon(Icons.sync),
               onTap: s.busy ? null : () => SyncService.instance.sync(),
+            ),
+            ListTile(
+              leading: Icon(Icons.link),
+              title: Text('초대 링크로 노트에 들어가기'),
+              subtitle: Text('받은 공유 링크를 붙여 넣으면 그 노트가 내 목록에 나타납니다'),
+              onTap: _joinByLink,
             ),
           ],
         );
@@ -797,7 +819,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           ListTile(
             leading: Icon(Icons.info_outline),
-            title: Text('잉크픽 1.8.1'),
+            title: Text('잉크픽 1.9.0'),
             subtitle: Text('필기 인식: Google ML Kit(기기 안에서 처리)\nAI 교정·일정 찾기·문서 정리: Google Gemini API\n노트와 일정은 이 기기에만 저장됩니다'),
             isThreeLine: true,
           ),

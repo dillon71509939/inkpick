@@ -61,6 +61,7 @@ class _NotesPageState extends State<NotesPage> {
     _load();
     // 웹이나 다른 기기에서 고친 것이 들어오면 목록을 다시 읽는다
     SyncService.instance.revision.addListener(_onSynced);
+    SyncService.instance.sharesRevision.addListener(_onSynced);
   }
 
   void _onSynced() {
@@ -70,6 +71,7 @@ class _NotesPageState extends State<NotesPage> {
   @override
   void dispose() {
     SyncService.instance.revision.removeListener(_onSynced);
+    SyncService.instance.sharesRevision.removeListener(_onSynced);
     _search.dispose();
     super.dispose();
   }
@@ -1008,6 +1010,15 @@ class _NotesPageState extends State<NotesPage> {
             : Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  // 공유 중인 노트(내가 공유했거나 공유받았거나)
+                  if (SyncService.instance.isShared(n.uid))
+                    Padding(
+                      padding: EdgeInsets.only(right: 6),
+                      child: Tooltip(
+                        message: SyncService.instance.sharedWithMe(n.uid) != null ? '공유받은 노트' : '공유 중인 노트',
+                        child: Icon(Icons.group, size: 18, color: kPrimaryFg),
+                      ),
+                    ),
                   if (count > 0)
                     Container(
                       padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),

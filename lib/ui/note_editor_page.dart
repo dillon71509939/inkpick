@@ -26,6 +26,7 @@ import '../util/doc_structure.dart';
 import '../util/folder_rules.dart';
 import '../util/ink_rows.dart';
 import '../util/recog_fix.dart';
+import 'share_sheet.dart';
 import 'confirm_cards_page.dart';
 import 'theme.dart';
 import 'widgets/event_editor.dart';
@@ -88,6 +89,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   bool _typing = false; // 키보드 도구가 켜져 있는가
   bool _typeOpen = false; // 입력 칸이 열려 있는가
   List<int> _typeRows = const <int>[]; // 고치고 있는 줄 번호들(새로 쓰는 글이면 비어 있음)
+  Map<int, String> _typeBase = const <int, String>{}; // 입력 칸을 열었을 때 그 줄들에 있던 글
   int _typeLines = 1; // 입력 칸에 있는 줄 수
   double _typeX = 0; // 입력 칸의 자리(캔버스 좌표)
   double _typeY = 0;
@@ -172,6 +174,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     _note = widget.note;
     // 동기화에게 "이 노트가 화면에 열려 있다"고 알린다. 웹이나 다른 기기에서 고치면 이 화면의 노트에 바로 반영된다
     SyncService.instance.attach(_note, _onRemoteChange);
+    SyncService.instance.peers.addListener(_onPeers);
+    SyncService.instance.sharesRevision.addListener(_onPeers);
     _docView = widget.startInTextView;
     _typeController.addListener(_onTypeChanged);
     _init();
@@ -238,6 +242,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
 
   @override
   void dispose() {
+    SyncService.instance.peers.removeListener(_onPeers);
+    SyncService.instance.sharesRevision.removeListener(_onPeers);
     SyncService.instance.detach(_note);
     _idleTimer?.cancel();
     _chipTimer?.cancel();
@@ -251,8 +257,35 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
 
   /// 웹이나 다른 기기에서 이 노트를 고쳤을 때 동기화가 부른다(노트 내용은 이미 바뀌어 있다).
   /// 새로 들어온 손글씨는 이 기기가 인식해서 글로 바꾼다(인식기는 앱에만 있다).
+  // ------------------------------------------------------------ 공유
+  /// 남이 나와 공유한 노트면 그 정보(권한, 주인). 내 노트면 null.
+  SharedNote? get _guest => SyncService.instance.sharedWithMe(_note.uid);
+
+  /// 보기 권한만 있는 노트인가(고칠 수 없다)
+  bool get _readOnly => _guest?.canEdit == false;
+
+  /// 같이 보는 사람이 바뀌었거나 공유 상태가 바뀌었다: 다시 그린다
+  void _onPeers() {
+    if (mounted && !_closing) setState(() {});
+  }
+
+  Future<void> _openShare() async {
+    _commitTyping();
+    await _db.upsertNote(_note); // 방금 만든 노트도 서버에 올라가 있어야 공유할 수 있다
+    if (!mounted) return;
+    final left = await showShareSheet(context, _note);
+    if (left && mounted) Navigator.of(context).pop();
+  }
+
   void _onRemoteChange() {
     if (!mounted || _closing) return;
+    // 주인이 나를 내보냈거나 공유를 끝냈다: 알리고 닫는다(닫히면 이 기기에서 치워진다)
+    if (SyncService.instance.isOrphaned(_note.uid)) {
+      _closing = true;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('이 노트의 공유가 끝났습니다.')));
+      Navigator.of(context).pop();
+      return;
+    }
     for (final s in _note.strokes) {
       if (!_seenStrokes.add(s.id)) continue; // 이미 알던 획
       final row = _rowOf(s);
@@ -317,6 +350,12 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
 
   // ------------------------------------------------------------ 획 이벤트
   void _onStrokeEnd(InkStroke s) {
+    if (_readOnly) {
+      setState(() => _revision++); // 보기만 할 수 있는 노트: 그은 것을 받지 않는다
+      return;
+    }
+    // 같이 보는 사람에게 내 펜이 어디 있는지 알린다
+    if (s.points.isNotEmpty) SyncService.instance.sendCursor(_note.uid, s.points.last.x, s.points.last.y);
     // 밑줄 칸이 아니라, 이미 쓴 글씨가 차지한 범위를 보고 줄을 정한다(화살표·동그라미는 -1)
     // 형광펜은 글씨가 아니므로 줄에 넣지 않는다(인식하지 않는다).
     var row = s.isHighlighter
@@ -395,6 +434,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   }
 
   void _openTypeBox(double x, double y, List<int> rows, String text) {
+    // 고치기 전의 글을 적어 둔다. 내가 고치는 동안 다른 사람이 같은 줄을 고쳤으면 서버가 이 글을 기준으로 둘을 합친다
+    _typeBase = <int, String>{for (final r in rows) r: _note.lines[r]?.text ?? ''};
     setState(() {
       _typeOpen = true;
       _typeRows = rows;
@@ -425,6 +466,10 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   /// 엔터는 입력 칸 안에서 줄만 바꾼다(줄마다 칸을 새로 열지 않는다).
   void _commitTyping() {
     if (!_typeOpen) return;
+    for (final e in _typeBase.entries) {
+      SyncService.instance.rememberLineBase(_note.uid, e.key, e.value);
+    }
+    _typeBase = const <int, String>{};
     final rowH = _note.rowHeight;
     final placed = splitTypedLines(_typeController.text);
     final old = _typeRows;
@@ -482,6 +527,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   }
 
   void _onErase(Offset p) {
+    if (_readOnly) return;
     final hit = <InkStroke>[];
     for (final s in _note.strokes) {
       if (s.points.isEmpty) continue;
@@ -1257,7 +1303,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     final ok = await _service.shouldSuggest(noteId: id, row: row, result: result);
     if (!mounted || !ok) return;
 
-    if (_settings.autoRegister && !result.fromLlm && !result.fromTitle) {
+    // 남의 노트(공유받은 노트)에 적힌 일정은 내 캘린더에 자동으로 넣지 않고 물어본다
+    if (_settings.autoRegister && !result.fromLlm && !result.fromTitle && _guest == null) {
       // 규칙 파서가 읽은 일정은 바로 등록하고, 칩에서 취소할 수 있게 한다
       final event = await _service.accept(result, noteId: id, row: row, settings: _settings);
       if (!mounted) return;
@@ -1657,6 +1704,16 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
             ),
           ),
           actions: [
+            ..._buildPeerAvatars(),
+            if (SyncService.instance.signedIn)
+              IconButton(
+                tooltip: '공유',
+                icon: Icon(
+                  SyncService.instance.isShared(_note.uid) ? Icons.group : Icons.person_add_alt_1_outlined,
+                  color: SyncService.instance.isShared(_note.uid) ? kPrimaryFg : null,
+                ),
+                onPressed: _loaded && !_closing ? _openShare : null,
+              ),
             IconButton(
               tooltip: _note.favorite ? '즐겨찾기 해제' : '즐겨찾기',
               icon: Icon(_note.favorite ? Icons.star : Icons.star_border, color: _note.favorite ? kStar : null),
@@ -1686,6 +1743,73 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     );
   }
 
+  /// 사람마다 다른 색(이메일로 정한다. 웹과 같은 색 목록)
+  static const List<int> _peerColors = <int>[
+    0xFFD6408A, 0xFF1F5FBF, 0xFF1E8A4C, 0xFFE07B28, 0xFF7A4FB5, 0xFFC0392B, 0xFF0F8B8D, 0xFF6B7280, //
+  ];
+  Color _peerColor(Peer p) {
+    var h = 0;
+    for (final c in (p.email.isNotEmpty ? p.email : p.name).codeUnits) {
+      h = (h * 31 + c) & 0xFFFFFFFF;
+    }
+    return Color(_peerColors[h % _peerColors.length]);
+  }
+
+  /// 위쪽 줄: 지금 같이 보고 있는 사람들의 동그라미(한 사람이 기기 둘로 보면 하나만)
+  List<Widget> _buildPeerAvatars() {
+    final seen = <String, Peer>{};
+    for (final p in SyncService.instance.peers.value) {
+      seen[p.email.isNotEmpty ? p.email : p.name] = p;
+    }
+    return [
+      for (final p in seen.values.take(4))
+        Padding(
+          padding: EdgeInsets.only(right: 2),
+          child: Tooltip(
+            message: '${p.label} — 지금 보고 있음',
+            child: CircleAvatar(
+              radius: 13,
+              backgroundColor: _peerColor(p),
+              child: Text(
+                p.label.isEmpty ? '?' : p.label.substring(0, 1).toUpperCase(),
+                style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+            ),
+          ),
+        ),
+    ];
+  }
+
+  /// 종이 위: 같이 보는 사람들의 커서(종이 좌표 그대로)
+  List<Widget> _buildPeerCursors() {
+    return [
+      for (final p in SyncService.instance.peers.value)
+        if (p.x != null && p.y != null)
+          Positioned(
+            left: p.x!,
+            top: p.y!,
+            child: IgnorePointer(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.near_me, size: 16, color: _peerColor(p)),
+                  Container(
+                    margin: EdgeInsets.only(top: 12),
+                    padding: EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                    decoration: BoxDecoration(color: _peerColor(p), borderRadius: BorderRadius.circular(8)),
+                    child: Text(
+                      p.typing ? '${p.label} · 입력 중' : p.label,
+                      style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+    ];
+  }
+
   Widget _buildBody() {
     if (!_loaded) return Center(child: CircularProgressIndicator());
     if (_closing) {
@@ -1707,7 +1831,17 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     return Column(
       children: [
         if (!_modelReady) _buildModelBanner(),
-        if (!_docView) _buildToolbar(),
+        if (_guest != null)
+          Container(
+            width: double.infinity,
+            color: kSelectedBg,
+            padding: EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            child: Text(
+              '${_guest!.owner}님이 공유한 노트 · ${_readOnly ? '보기만 할 수 있습니다' : '같이 고칠 수 있습니다'}',
+              style: TextStyle(fontSize: 12.5, color: kText),
+            ),
+          ),
+        if (!_docView && !_readOnly) _buildToolbar(),
         Expanded(child: _docView ? _buildDocView() : _buildCanvasArea()),
         if (!_docView) _buildLiveStrip(),
       ],
@@ -1925,6 +2059,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                                     ),
                                   ),
                                   ..._buildTypedLayer(pageWidth),
+                                  ..._buildPeerCursors(),
                                 ],
                               ),
                             ),

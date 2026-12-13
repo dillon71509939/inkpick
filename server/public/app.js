@@ -43,7 +43,39 @@ const state = {
   undo: [], // 되돌릴 수 있는 일들: { noteId, added: [[id, data]], removed: [[id, data]] }
   redo: [],
   erasing: null, // 지우개를 한 번 대고 지운 획들(뗄 때 한 묶음으로 되돌리기에 넣는다)
+  sharedWithMe: new Map(), // 노트 id → { role: 'edit' | 'view', owner: { name, email } }  (남이 나와 공유한 노트)
+  sharedByMe: new Map(), // 노트 id → { members, link }  (내가 공유한 노트)
+  lineBase: new Map(), // 줄 레코드 id → 서버가 마지막으로 알던 글(둘이 같은 줄을 고쳤을 때 합치는 기준)
+  acked: new Map(), // "kind/id" → 내가 보낸 것에 서버가 매긴 번호(그보다 예전 값이 늦게 도착하면 버린다)
+  peers: new Map(), // 연결 번호 → 같은 노트를 보고 있는 사람 { note, user, x, y, typing }
 };
+
+/** 이 노트에서 내 권한: 'owner' | 'edit' | 'view' */
+const roleOf = (id) => state.sharedWithMe.get(id)?.role ?? 'owner';
+const canEdit = (id) => roleOf(id) !== 'view' && !state.notes.get(id)?.trashedAt;
+
+/**
+ * 두 사람이 같은 글 줄을 동시에 고쳤을 때 합친다. 서버(src/db.js)의 merge3와 같은 규칙이다.
+ * base: 고치기 전 글, theirs: 상대가 고친 글, mine: 내가 고친 글.
+ * 서로 다른 곳을 고쳤으면 둘 다 넣고, 같은 글자를 다르게 고쳤을 때만 내 것이 이긴다.
+ */
+function merge3(base, theirs, mine) {
+  if (theirs === base || theirs === mine) return mine;
+  if (mine === base) return theirs;
+  const span = (next) => {
+    let p = 0;
+    while (p < base.length && p < next.length && base[p] === next[p]) p++;
+    let q = 0;
+    while (q < base.length - p && q < next.length - p && base[base.length - 1 - q] === next[next.length - 1 - q]) q++;
+    return { start: p, end: base.length - q, text: next.slice(p, next.length - q) };
+  };
+  const a = span(theirs);
+  const b = span(mine);
+  const join = (x, y) => base.slice(0, x.start) + x.text + base.slice(x.end, y.start) + y.text + base.slice(y.end);
+  if (a.end <= b.start) return join(a, b);
+  if (b.end <= a.start) return join(b, a);
+  return mine;
+}
 
 // ------------------------------------------------------------------ 서버와 말하기
 async function api(method, url, body) {
@@ -87,7 +119,14 @@ async function push() {
   pushing = true;
   const batch = state.queue.slice(0, 500);
   try {
-    await api('POST', '/api/sync', { device: DEVICE, records: batch });
+    // 글 줄은 "서버가 마지막으로 알던 글"(base)을 같이 보낸다. 그 사이 다른 사람이 고쳤으면 서버가 둘을 합친다
+    const records = batch.map((r) => (r.kind === 'line' && !r.deleted ? { ...r, base: state.lineBase.get(r.id) ?? '' } : r));
+    const { applied } = await api('POST', '/api/sync', { device: DEVICE, records });
+    for (const a of applied ?? []) state.acked.set(`${a.kind}/${a.id}`, a.seq);
+    for (const r of batch) {
+      // 이제 서버는 내가 보낸 글까지 알고 있다
+      if (r.kind === 'line') r.deleted ? state.lineBase.delete(r.id) : state.lineBase.set(r.id, r.data.t ?? '');
+    }
     // 보내는 동안 같은 레코드를 또 고쳤으면 그것은 줄에 남긴다
     state.queue = state.queue.filter((r) => !batch.includes(r));
     for (const r of batch) {
@@ -95,6 +134,8 @@ async function push() {
       if (!state.queue.some((q) => `${q.kind}/${q.id}` === key)) state.pending.delete(key);
     }
     setSync('ok', '저장됨');
+    // 글 줄은 서버가 다른 사람의 것과 합쳤을 수 있으니 결과를 받아 온다
+    if (batch.some((r) => r.kind === 'line')) pull();
   } catch (e) {
     const full = e.message.includes('저장 공간');
     setSync('off', full ? '저장 공간이 가득 참' : '저장 대기 중');
@@ -113,11 +154,12 @@ async function pull() {
   pulling = true;
   try {
     for (;;) {
-      const { records, more } = await api('GET', `/api/sync?since=${state.since}&limit=1000`);
+      const { records, more, shares } = await api('GET', `/api/sync?since=${state.since}&limit=1000`);
       for (const r of records) {
         applyRemote(r);
         state.since = Math.max(state.since, r.seq);
       }
+      if (shares) applyShares(shares);
       if (!more) break;
     }
     setSync('ok', state.queue.length ? '저장 중' : '저장됨');
@@ -134,9 +176,30 @@ async function pull() {
   }
 }
 
+/** 공유 상태를 반영한다. 더는 공유받지 않는 노트는 화면에서 치운다. */
+function applyShares(shares) {
+  const withMe = new Map(shares.withMe.map((s) => [s.noteId, s]));
+  for (const id of state.sharedWithMe.keys()) {
+    if (withMe.has(id)) continue;
+    state.notes.delete(id);
+    state.strokes.delete(id);
+    state.lines.delete(id);
+    state.queue = state.queue.filter((r) => r.id !== id && r.noteId !== id); // 보내려던 것도 버린다
+    if (state.current === id) {
+      state.current = null;
+      $('app').dataset.view = 'list';
+      $('share').close();
+      setTimeout(() => alert('이 노트의 공유가 끝났습니다.'), 0);
+    }
+  }
+  state.sharedWithMe = withMe;
+  state.sharedByMe = new Map(shares.byMe.map((s) => [s.noteId, s]));
+}
+
 /** 서버에서 온 레코드 하나를 메모리에 반영한다. */
 function applyRemote(r) {
   if (state.pending.has(`${r.kind}/${r.id}`)) return; // 내가 방금 고친 것이 곧 올라간다
+  if (r.seq < (state.acked.get(`${r.kind}/${r.id}`) ?? 0)) return; // 내가 보낸 것보다 예전 값이 늦게 왔다
   if (r.kind === 'note') {
     if (r.deleted) {
       state.notes.delete(r.id);
@@ -154,8 +217,15 @@ function applyRemote(r) {
   } else if (r.kind === 'line' && r.noteId) {
     const map = bucket(state.lines, r.noteId);
     const row = Number(r.id.slice(r.id.lastIndexOf(':') + 1));
-    if (r.deleted) map.delete(row);
-    else map.set(row, r.data);
+    const before = state.lineBase.get(r.id) ?? '';
+    if (r.deleted) {
+      map.delete(row);
+      state.lineBase.delete(r.id);
+    } else {
+      map.set(row, r.data);
+      state.lineBase.set(r.id, r.data.t ?? '');
+      if (r.noteId === state.current) rebaseTyping(row, before, r.data.t ?? '');
+    }
   }
 }
 
@@ -177,13 +247,20 @@ async function connect() {
     }
     const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?ticket=${ticket}`);
     socket = ws;
-    ws.onopen = () => (retry = 0);
+    ws.onopen = () => {
+      retry = 0;
+      sendPresence(true); // 다시 붙었으면 지금 보고 있는 노트를 다시 알린다
+    };
     ws.onmessage = (e) => {
       const msg = JSON.parse(e.data);
+      if (msg.type === 'presence') return void onPresence(msg);
+      if (msg.type === 'shares') return void pull(); // 초대받았거나, 내보내졌거나, 누가 들어왔다
       if (msg.latest > state.since && msg.device !== DEVICE) pull();
       else if (msg.type === 'hello') pull();
     };
     ws.onclose = () => {
+      state.peers.clear();
+      renderPeers();
       if (socket !== ws || !state.token) return;
       setSync('off', '다시 연결 중');
       setTimeout(connect, Math.min(15000, 1000 * 2 ** retry++)); // 점점 간격을 늘려 다시 붙는다
@@ -241,13 +318,32 @@ async function signIn(url, body) {
   }
 }
 
-function enter(user) {
+// 초대 링크(/?join=…)로 왔으면 그 글자를 기억해 두고 주소창에서는 지운다(로그인하는 동안에도 잃지 않게)
+{
+  const token = new URLSearchParams(location.search).get('join');
+  if (token) {
+    sessionStorage.setItem('inkpick.join', token);
+    history.replaceState(null, '', location.pathname);
+  }
+}
+
+async function enter(user) {
   state.user = user;
   $('login').hidden = true;
   $('app').hidden = false;
   $('who').textContent = user.email || user.name;
-  pull();
   connect();
+  const token = sessionStorage.getItem('inkpick.join');
+  sessionStorage.removeItem('inkpick.join');
+  if (!token) return void pull();
+  try {
+    const { noteId } = await api('POST', '/api/join', { token });
+    await pull();
+    if (state.notes.has(noteId)) openNote(noteId);
+  } catch (e) {
+    await pull();
+    alert(e.message);
+  }
 }
 
 function logout() {
@@ -261,9 +357,10 @@ function logout() {
 /** 지금 고른 보기(전체·즐겨찾기·폴더·휴지통)에 드는 노트들 */
 function shownNotes() {
   const f = state.filter;
-  return [...state.notes.entries()].filter(([, n]) => {
-    if (f === 'trash') return !!n.trashedAt;
+  return [...state.notes.entries()].filter(([id, n]) => {
+    if (f === 'trash') return !!n.trashedAt && !state.sharedWithMe.has(id);
     if (n.trashedAt) return false;
+    if (f === 'shared') return state.sharedWithMe.has(id) || state.sharedByMe.has(id);
     if (f === 'fav') return !!n.fav;
     if (f === 'none') return !n.subject || !state.folders.has(n.subject);
     if (f.startsWith('folder:')) return n.subject === f.slice(7);
@@ -289,6 +386,7 @@ function renderFilter() {
   const options = [
     ['all', `전체 (${count(() => true)})`],
     ['fav', `★ 즐겨찾기 (${count((n) => n.fav)})`],
+    ['shared', `공유 노트 (${[...state.notes.entries()].filter(([id, n]) => !n.trashedAt && (state.sharedWithMe.has(id) || state.sharedByMe.has(id))).length})`],
     ...folderList().map(([id, f]) => [`folder:${id}`, `${f.name || '(이름 없음)'} (${count((n) => n.subject === id)})`]),
     ['none', `폴더 없음 (${count((n) => !n.subject || !state.folders.has(n.subject))})`],
     ['trash', `휴지통 (${[...state.notes.values()].filter((n) => n.trashedAt).length})`],
@@ -325,6 +423,12 @@ function renderList() {
         t.append(star);
       }
       t.append(n.title || '(제목 없음)');
+      if (state.sharedWithMe.has(id) || state.sharedByMe.has(id)) {
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.textContent = state.sharedWithMe.has(id) ? '공유받음' : '공유 중';
+        t.append(badge);
+      }
       const s = document.createElement('span');
       s.className = 's';
       const date = n.updatedAt ? new Date(n.updatedAt).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric' }) : '';
@@ -340,6 +444,9 @@ function renderList() {
 function openNote(id) {
   state.current = id;
   $('app').dataset.view = id ? 'note' : 'list';
+  state.peers.clear();
+  renderPeers();
+  sendPresence(true);
   renderList();
   renderNote(true);
 }
@@ -369,7 +476,16 @@ function renderNote(resetScroll = false) {
   // 휴지통의 노트는 보기만 하고, 되살린 뒤에 고친다
   $('note').dataset.trashed = String(!!note.trashedAt);
   $('trash-bar').hidden = !note.trashedAt;
-  $('title').readOnly = !!note.trashedAt;
+  // 공유받은 노트: 폴더·즐겨찾기·삭제는 주인의 것이라 숨기고, 보기 권한이면 도구도 숨긴다
+  const guest = state.sharedWithMe.get(id);
+  $('note').dataset.guest = String(!!guest);
+  $('note').dataset.readonly = String(!canEdit(id));
+  $('shared-bar').hidden = !guest;
+  if (guest) {
+    $('shared-bar').textContent = `${guest.owner.name || guest.owner.email}님이 공유한 노트 · ${guest.role === 'view' ? '보기만 할 수 있습니다' : '같이 고칠 수 있습니다'}`;
+  }
+  $('open-share').hidden = !!note.trashedAt;
+  $('title').readOnly = !canEdit(id);
   $('fav').textContent = note.fav ? '★' : '☆';
   $('fav').setAttribute('aria-pressed', String(!!note.fav));
   fillSelect($('folder'), [['', '폴더 없음'], ...folderList().map(([fid, f]) => [fid, f.name || '(이름 없음)'])], note.subject || '');
@@ -464,7 +580,7 @@ function pointOf(e) {
 
 paper.addEventListener('pointerdown', (e) => {
   if (!state.current || e.button > 0) return;
-  if (state.notes.get(state.current)?.trashedAt) return; // 휴지통의 노트는 보기만 한다
+  if (!canEdit(state.current)) return; // 휴지통의 노트와 보기 권한인 노트는 보기만 한다
   const [x, y] = pointOf(e);
   if (state.tool === 'text') {
     e.preventDefault(); // 종이가 초점을 가져가서 방금 만든 입력 칸이 바로 닫히지 않게
@@ -486,6 +602,8 @@ paper.addEventListener('pointerdown', (e) => {
 });
 
 paper.addEventListener('pointermove', (e) => {
+  const [cx, cy] = pointOf(e);
+  moveCursor(cx, cy); // 같이 보는 사람들에게 내 커서 자리를 알린다
   if (!paper.hasPointerCapture(e.pointerId)) return;
   // 브라우저가 한 화면 사이에 모아 둔 점까지 다 받아야 빠르게 쓴 글씨가 각지지 않는다
   for (const ev of e.getCoalescedEvents?.() ?? [e]) {
@@ -577,7 +695,8 @@ function stepHistory(back) {
 // ------------------------------------------------------------------ 키보드로 쓴 줄
 function renderTyped() {
   const layer = $('typed');
-  const editing = layer.querySelector('.box:focus');
+  const focused = document.activeElement;
+  const editing = focused?.classList?.contains('box') && layer.contains(focused) ? focused : null;
   const lines = state.lines.get(state.current) || new Map();
   const rowH = rowHeightOf(state.current);
   for (const box of [...layer.children]) if (box !== editing) box.remove();
@@ -591,7 +710,7 @@ function renderTyped() {
 function typedBox(row, x, y, text, rowH) {
   const box = document.createElement('div');
   box.className = 'box';
-  box.contentEditable = 'plaintext-only';
+  box.contentEditable = canEdit(state.current) ? 'plaintext-only' : 'false';
   box.spellcheck = false;
   box.dataset.row = row;
   box.style.left = x + 'px';
@@ -600,6 +719,7 @@ function typedBox(row, x, y, text, rowH) {
   box.style.height = Math.round(rowH * 0.5) + 'px';
   box.textContent = text;
   box.setAttribute('aria-label', '키보드로 쓴 줄');
+  let timer = null;
   box.addEventListener('keydown', (e) => {
     if (e.isComposing) return; // 한글을 조합하는 중의 엔터는 글자 확정이다
     if (e.key === 'Enter' || e.key === 'Escape') {
@@ -607,7 +727,27 @@ function typedBox(row, x, y, text, rowH) {
       box.blur();
     }
   });
-  box.addEventListener('blur', () => commitTyped(box, x, y));
+  // 치는 동안에도 잠깐씩 저장해서 같이 보는 사람에게 바로 보이게 한다
+  box.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => saveTyped(box, x, false), 400);
+  });
+  box.addEventListener('compositionstart', () => (box.dataset.composing = '1'));
+  box.addEventListener('compositionend', () => {
+    delete box.dataset.composing;
+    // 조합하는 동안 미뤄 둔 다른 사람의 고침을 이제 반영한다
+    if (box.dataset.waiting != null) {
+      const [before, server] = JSON.parse(box.dataset.waiting);
+      delete box.dataset.waiting;
+      rebaseTyping(Number(box.dataset.row), before, server);
+    }
+  });
+  box.addEventListener('focus', () => sendPresence(true));
+  box.addEventListener('blur', () => {
+    clearTimeout(timer);
+    saveTyped(box, x, true);
+    sendPresence(true);
+  });
   return box;
 }
 
@@ -621,27 +761,58 @@ function startTyping(x, y) {
   setTimeout(() => box.focus(), 0);
 }
 
-function commitTyped(box, x, y) {
+/** 입력 칸의 글을 저장한다. [done]이면 입력을 끝낸 것(칸을 다시 그린다), 아니면 치는 중의 중간 저장. */
+function saveTyped(box, x, done) {
+  const noteId = state.current;
+  if (!noteId || !box.isConnected) return;
   const row = Number(box.dataset.row);
-  const text = box.textContent.replace(/\n/g, ' ').trim();
-  const lines = bucket(state.lines, state.current);
-  const id = `${state.current}:${row}`;
+  const raw = box.textContent.replace(/\n/g, ' ');
+  const text = done ? raw.trim() : raw;
+  const lines = bucket(state.lines, noteId);
+  const id = `${noteId}:${row}`;
   const old = lines.get(row);
   const top = parseFloat(box.style.top);
-  if (!text) {
-    if (old) {
+  if (!text.trim()) {
+    // 비웠으면 줄을 지운다. 치는 중에는 지우지 않는다(다 지우고 새로 쓰는 중일 수 있다)
+    if (done && old) {
       lines.delete(row);
-      enqueue({ kind: 'line', id, noteId: state.current, deleted: true });
-      touchNote(state.current);
+      enqueue({ kind: 'line', id, noteId, deleted: true });
+      touchNote(noteId);
     }
   } else if (!old || old.t !== text) {
     const data = { t: text, m: 1, x, y: top };
     lines.set(row, data);
-    enqueue({ kind: 'line', id, noteId: state.current, data });
-    touchNote(state.current);
+    enqueue({ kind: 'line', id, noteId, data });
+    touchNote(noteId);
   }
-  renderTyped();
+  if (done) renderTyped();
   renderLines();
+}
+
+/**
+ * 내가 고치고 있는 줄을 다른 사람이 고쳤을 때: 내 입력 칸의 글에 그 사람의 고침을 합쳐 넣는다.
+ * [before]는 그 고침이 오기 전에 서버가 알던 글, [server]는 지금 서버의 글.
+ */
+function rebaseTyping(row, before, server) {
+  const box = $('typed').querySelector(`.box[data-row="${row}"]`);
+  if (!box || document.activeElement !== box) return; // 고치는 중이 아니면 renderTyped가 새 글로 다시 그린다
+  if (box.dataset.composing) {
+    // 한글을 조합하는 중에 글을 바꾸면 조합이 깨진다. 끝난 뒤에 한다
+    const first = box.dataset.waiting ? JSON.parse(box.dataset.waiting)[0] : before;
+    box.dataset.waiting = JSON.stringify([first, server]);
+    return;
+  }
+  const mine = box.textContent;
+  const merged = merge3(before, server, mine);
+  if (merged === mine) return;
+  // 커서가 제자리에 있도록: 바뀐 곳이 커서 앞이면 그만큼 민다
+  const sel = getSelection();
+  const caret = sel.rangeCount && box.contains(sel.anchorNode) ? sel.anchorOffset : mine.length;
+  let p = 0;
+  while (p < mine.length && p < merged.length && mine[p] === merged[p]) p++;
+  const next = caret <= p ? caret : Math.max(p, caret + merged.length - mine.length);
+  box.textContent = merged;
+  if (box.firstChild) sel.collapse(box.firstChild, Math.min(next, merged.length));
 }
 
 function renderLines() {
@@ -656,6 +827,175 @@ function renderLines() {
     }),
   );
 }
+
+// ------------------------------------------------------------------ 같이 보는 사람(접속 표시와 커서)
+const PEER_COLORS = ['#d6408a', '#1f5fbf', '#1e8a4c', '#e07b28', '#7a4fb5', '#c0392b', '#0f8b8d', '#6b7280'];
+function peerColor(user) {
+  let h = 0;
+  for (const ch of user.email || user.name || '') h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return PEER_COLORS[h % PEER_COLORS.length];
+}
+
+let presenceTimer = null;
+let lastCursor = [null, null];
+/** 서버에 "나는 이 노트를 보고 있고 커서가 여기 있다"고 알린다. [now]가 아니면 잦은 전송을 0.06초에 한 번으로 줄인다. */
+function sendPresence(now = false) {
+  const send = () => {
+    presenceTimer = null;
+    if (socket?.readyState !== WebSocket.OPEN) return;
+    const typing = !!document.activeElement?.classList?.contains('box');
+    socket.send(JSON.stringify({ type: 'presence', note: state.current, x: lastCursor[0], y: lastCursor[1], typing }));
+  };
+  if (now) {
+    clearTimeout(presenceTimer);
+    return void send();
+  }
+  if (!presenceTimer) presenceTimer = setTimeout(send, 60);
+}
+
+function moveCursor(x, y) {
+  lastCursor = [x, y];
+  sendPresence();
+}
+paper.addEventListener('pointerleave', () => {
+  lastCursor = [null, null];
+  sendPresence();
+});
+
+function onPresence(msg) {
+  if (msg.gone || msg.note !== state.current) state.peers.delete(msg.id);
+  else state.peers.set(msg.id, msg);
+  renderPeers();
+}
+
+function renderPeers() {
+  const peers = [...state.peers.entries()];
+  // 위쪽의 동그라미: 한 사람이 창을 여러 개 열었으면 하나로 보인다
+  const seen = new Map();
+  for (const [, p] of peers) seen.set(p.user.email || p.user.name, p.user);
+  $('peers').replaceChildren(
+    ...[...seen.values()].map((user) => {
+      const el = document.createElement('span');
+      el.className = 'peer';
+      el.style.background = peerColor(user);
+      el.textContent = (user.name || user.email || '?').slice(0, 1).toUpperCase();
+      el.title = `${user.name || user.email} — 지금 보고 있음`;
+      return el;
+    }),
+  );
+  // 종이 위의 커서
+  const layer = $('cursors');
+  const keep = new Set();
+  for (const [id, p] of peers) {
+    if (p.x == null || p.y == null) continue;
+    keep.add(String(id));
+    let el = layer.querySelector(`[data-id="${id}"]`);
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'cursor';
+      el.dataset.id = id;
+      const color = peerColor(p.user);
+      el.innerHTML = `<svg width="16" height="18" viewBox="0 0 16 18"><path d="M1 1l5.2 15 2.3-6.2 6.2-2.3z" fill="${color}" stroke="#fff" stroke-width="1.2"/></svg><span style="background:${color}"></span>`;
+      layer.append(el);
+    }
+    el.querySelector('span').textContent = (p.user.name || p.user.email || '') + (p.typing ? ' · 입력 중' : '');
+    el.style.transform = `translate(${p.x}px, ${p.y}px)`;
+  }
+  for (const el of [...layer.children]) if (!keep.has(el.dataset.id)) el.remove();
+}
+
+// ------------------------------------------------------------------ 공유 창
+const linkUrl = (token) => `${location.origin}/?join=${token}`;
+
+async function shareCall(method, what, body) {
+  $('share-error').textContent = '';
+  try {
+    renderShare(await api(method, `/api/notes/${state.current}/${what}`, body));
+  } catch (e) {
+    $('share-error').textContent = e.message;
+  }
+}
+
+function renderShare(info) {
+  const owner = info.role === 'owner';
+  $('share-owner').hidden = !owner;
+  $('share-guest').hidden = owner;
+  if (owner) {
+    $('link-on').checked = info.link.on;
+    $('link-box').hidden = !info.link.on;
+    $('link-role').value = info.link.role;
+    $('link-url').value = info.link.token ? linkUrl(info.link.token) : '';
+  } else {
+    $('share-guest-text').textContent = `${info.owner.name || info.owner.email}님의 노트입니다. 내 권한: ${info.role === 'view' ? '보기만' : '편집'}`;
+  }
+  const me = (state.user?.email || '').toLowerCase();
+  const row = (who, sub, ...controls) => {
+    const li = document.createElement('li');
+    const span = document.createElement('span');
+    span.className = 'who';
+    span.textContent = who;
+    const small = document.createElement('small');
+    small.textContent = sub;
+    span.append(small);
+    li.append(span, ...controls);
+    return li;
+  };
+  $('members').replaceChildren(
+    row(info.owner.name || info.owner.email, `${info.owner.email} · 주인`),
+    ...info.members.map((m) => {
+      const sub = `${m.email}${m.email === me ? ' (나)' : ''}${m.joined ? '' : ' · 아직 로그인한 적 없음'}`;
+      if (!owner) return row(m.name || m.email, `${sub} · ${m.role === 'view' ? '보기만' : '편집'}`);
+      const role = document.createElement('select');
+      role.setAttribute('aria-label', `${m.email}의 권한`);
+      role.append(new Option('편집', 'edit'), new Option('보기만', 'view'));
+      role.value = m.role;
+      role.onchange = () => shareCall('POST', 'members', { email: m.email, role: role.value });
+      const out = document.createElement('button');
+      out.className = 'link danger';
+      out.textContent = '내보내기';
+      out.onclick = () => shareCall('DELETE', 'members', { email: m.email });
+      return row(m.name || m.email, sub, role, out);
+    }),
+  );
+  pull(); // 목록의 "공유 중" 표시를 맞춘다
+}
+
+$('open-share').onclick = async () => {
+  if (!state.current) return;
+  $('share-error').textContent = '';
+  // 방금 만든 노트면 서버에 올라간 뒤에 공유 설정을 연다
+  if (state.queue.length) await push();
+  $('members').replaceChildren();
+  $('share').showModal();
+  shareCall('GET', 'share');
+};
+$('link-on').onchange = (e) => shareCall('POST', 'share', { on: e.target.checked, role: $('link-role').value });
+$('link-role').onchange = (e) => shareCall('POST', 'share', { on: true, role: e.target.value });
+$('link-renew').onclick = () => confirm('새 링크를 만들까요? 예전 링크로는 더 들어올 수 없게 됩니다.') && shareCall('POST', 'share', { on: true, renew: true });
+$('link-copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('link-url').value);
+    $('link-copy').textContent = '복사됨';
+  } catch {
+    $('link-url').select(); // 복사가 막힌 브라우저에서는 골라 놓기만 한다
+  }
+  setTimeout(() => ($('link-copy').textContent = '복사'), 1500);
+};
+$('invite').onsubmit = async (e) => {
+  e.preventDefault();
+  await shareCall('POST', 'members', { email: $('invite-email').value, role: $('invite-role').value });
+  if (!$('share-error').textContent) $('invite-email').value = '';
+};
+$('share-leave').onclick = async () => {
+  if (!confirm('이 노트에서 나갈까요? 내 목록에서 사라집니다. 주인의 노트는 그대로 남습니다.')) return;
+  try {
+    await api('DELETE', `/api/notes/${state.current}/members`, { email: state.user.email });
+    $('share').close();
+    await pull();
+  } catch (e) {
+    $('share-error').textContent = e.message;
+  }
+};
 
 // ------------------------------------------------------------------ 버튼들
 function renderColors() {

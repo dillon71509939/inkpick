@@ -172,3 +172,25 @@ dialog p { margin: 6px 0; }
 dialog label { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
 dialog a { color: var(--primary); }
 progress { width: 100%; height: 8px; accent-color: var(--primary); }
+
+/* 공유: 같이 보는 사람, 커서, 공유 창 */
+#peers { display: inline-flex; gap: 0; align-items: center; }
+#peers .peer { width: 26px; height: 26px; border-radius: 50%; color: #fff; font-size: 12px; font-weight: 700; display: grid; place-items: center;
+  border: 2px solid var(--card); margin-left: -6px; }
+#peers .peer:first-child { margin-left: 0; }
+#cursors { position: absolute; left: 0; top: 0; pointer-events: none; }
+#cursors .cursor { position: absolute; transition: transform .08s linear; will-change: transform; }
+#cursors .cursor svg { display: block; }
+#cursors .cursor span { position: absolute; left: 12px; top: 14px; color: #fff; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 8px; white-space: nowrap; }
+#shared-bar { margin: 0; padding: 6px 14px; background: var(--selected); font-size: 13px; }
+#notes .badge { font-size: 11px; font-weight: 700; color: var(--primary); border: 1px solid var(--primary); border-radius: 8px; padding: 0 5px; margin-left: 6px; }
+#note[data-readonly="true"] #tools, #note[data-guest="true"] #folder, #note[data-guest="true"] #fav, #note[data-guest="true"] #delete-note { display: none; }
+#note[data-readonly="true"] #typed .box { pointer-events: none; }
+dialog .row { display: flex; gap: 8px; align-items: center; }
+dialog .row input { flex: 1; min-width: 0; border: 1px solid var(--rule); background: var(--bg); border-radius: 8px; padding: 7px 9px; }
+dialog .error { color: var(--danger); margin: 0; padding: 0 18px; font-size: 13px; }
+dialog .error:empty { display: none; }
+#members { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+#members li { display: flex; gap: 8px; align-items: center; }
+#members .who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#members .who small { color: var(--muted); display: block; }

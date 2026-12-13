@@ -341,3 +341,211 @@ test('로그인 연장: 오래된 토큰으로 연결하면 새 토큰을 같이
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------- 공유
+import { merge3 } from '../src/db.js';
+
+async function withServer(fn) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'inkpick-'));
+  const s = await start(path.join(dir, 'db.sqlite'));
+  try {
+    await fn(s);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const noteRec = (id, data = {}) => ({ kind: 'note', id, data: { title: id, ...data } });
+const lineRec = (noteId, row, t, base) => ({ kind: 'line', id: `${noteId}:${row}`, noteId, data: { t, m: true }, ...(base === undefined ? {} : { base }) });
+const pushAs = (s, token, records) => call(s.base, 'POST', '/api/sync', { token, body: { device: 'd', records } });
+const pullAs = async (s, token, since = 0) => (await call(s.base, 'GET', `/api/sync?since=${since}&limit=2000`, { token })).json;
+
+test('글 줄 합치기: 서로 다른 곳을 고치면 둘 다 남고, 같은 곳이면 나중 것이 이긴다', () => {
+  assert.equal(merge3('자바 시험', '자바 시험 3장', '12/10 자바 시험'), '12/10 자바 시험 3장');
+  assert.equal(merge3('abc', 'aXbc', 'abYc'), 'aXbYc');
+  assert.equal(merge3('', '안녕', '하세요'), '안녕하세요'); // 빈 줄에 둘 다 썼으면 먼저 온 것 뒤에 붙인다
+  assert.equal(merge3('abc', 'abc', 'abd'), 'abd'); // 한쪽만 고쳤다
+  assert.equal(merge3('abc', 'axc', 'abc'), 'axc');
+  assert.equal(merge3('abc', 'aXc', 'aYc'), 'aYc'); // 같은 글자를 다르게 고쳤다
+  assert.equal(merge3('abc', 'abd', 'abd'), 'abd');
+});
+
+test('공유(링크): 링크로 들어온 사람이 예전 내용까지 받고, 같이 고친 것이 주인의 노트에 들어간다', async () => {
+  await withServer(async (s) => {
+    const ann = await login(s.base, 'ann');
+    const bob = await login(s.base, 'bob');
+    await pushAs(s, ann, [noteRec('n1', { fav: true, subject: 'f1' }), stroke('s1', 'n1', 10), noteRec('n2')]);
+
+    // 공유하기 전에는 bob에게 아무것도 가지 않는다
+    const before = await pullAs(s, bob);
+    assert.equal(before.records.length, 0);
+    assert.equal((await call(s.base, 'GET', '/api/notes/n1/share', { token: bob })).status, 404);
+
+    // 링크를 켠다. 주인만 켤 수 있다
+    const link = (await call(s.base, 'POST', '/api/notes/n1/share', { token: ann, body: { on: true, role: 'edit' } })).json.link;
+    assert.ok(link.token.length >= 16);
+    assert.equal((await call(s.base, 'POST', '/api/join', { token: bob, body: { token: 'x'.repeat(32) } })).status, 404);
+    const joined = await call(s.base, 'POST', '/api/join', { token: bob, body: { token: link.token } });
+    assert.deepEqual(joined.json, { noteId: 'n1', role: 'edit' });
+
+    // bob은 이미 번호를 지나친 상태(since가 큼)여도 예전 내용을 받는다. 공유하지 않은 n2는 오지 않는다
+    const got = await pullAs(s, bob, before.latest);
+    assert.deepEqual(got.records.map((r) => `${r.kind}:${r.id}`).sort(), ['note:n1', 'stroke:s1']);
+    assert.deepEqual(got.shares.withMe, [{ noteId: 'n1', role: 'edit', owner: { name: 'ann', email: 'ann@example.com' } }]);
+    assert.deepEqual((await pullAs(s, ann)).shares.byMe, [{ noteId: 'n1', members: 1, link: true }]);
+
+    // bob이 획을 긋고 제목을 고친다. 폴더·즐겨찾기·휴지통은 주인의 것 그대로다
+    const pushed = await pushAs(s, bob, [stroke('s2', 'n1', 50), noteRec('n1', { title: '같이 쓰는 노트', fav: false, trashedAt: 123 })]);
+    assert.equal(pushed.status, 200);
+    const annSees = await pullAs(s, ann);
+    assert.ok(annSees.records.some((r) => r.id === 's2' && !r.deleted));
+    const n1 = annSees.records.find((r) => r.kind === 'note' && r.id === 'n1').data;
+    assert.equal(n1.title, '같이 쓰는 노트');
+    assert.equal(n1.fav, true);
+    assert.equal(n1.subject, 'f1');
+    assert.equal('trashedAt' in n1, false);
+
+    // bob은 노트를 지울 수 없다. 자기 노트는 그대로 자기 자리에 저장된다
+    const del = await pushAs(s, bob, [{ kind: 'note', id: 'n1', deleted: true }, noteRec('mine')]);
+    assert.deepEqual(del.json.refused, [{ kind: 'note', id: 'n1' }]);
+    assert.ok((await pullAs(s, ann)).records.some((r) => r.kind === 'note' && r.id === 'n1' && !r.deleted));
+    assert.equal((await pullAs(s, ann)).records.some((r) => r.id === 'mine'), false);
+
+    // 주인이 내보내면 더 받지 못하고, 보낸 것은 자기 자리에 떨어진다(주인의 노트는 건드리지 못한다)
+    await call(s.base, 'DELETE', '/api/notes/n1/members', { token: ann, body: { email: 'bob@example.com' } });
+    assert.deepEqual((await pullAs(s, bob)).shares.withMe, []);
+    assert.equal((await pullAs(s, bob)).records.some((r) => r.id === 's1'), false);
+    await pushAs(s, bob, [stroke('s3', 'n1', 90)]);
+    assert.equal((await pullAs(s, ann)).records.some((r) => r.id === 's3'), false);
+
+    // 링크를 끄면 그 링크로 다시 들어올 수 없다
+    await call(s.base, 'POST', '/api/notes/n1/share', { token: ann, body: { on: false } });
+    assert.equal((await call(s.base, 'POST', '/api/join', { token: bob, body: { token: link.token } })).status, 404);
+    // 새 링크를 만들면 예전 링크는 죽는다
+    const renewed = (await call(s.base, 'POST', '/api/notes/n1/share', { token: ann, body: { on: true, renew: true } })).json.link;
+    assert.notEqual(renewed.token, link.token);
+    assert.equal((await call(s.base, 'POST', '/api/join', { token: bob, body: { token: link.token } })).status, 404);
+  });
+});
+
+test('공유(이메일 초대): 아직 가입하지 않은 사람도 초대할 수 있고, 보기 권한은 고치지 못한다', async () => {
+  await withServer(async (s) => {
+    const ann = await login(s.base, 'ann');
+    await pushAs(s, ann, [noteRec('n1'), stroke('s1', 'n1', 10)]);
+    // 주인이 아니면 초대할 수 없고, 이상한 이메일과 자기 자신은 안 된다
+    assert.equal((await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'nope' } })).status, 400);
+    assert.equal((await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'ann@example.com' } })).status, 400);
+    const invited = await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: ' Cara@Example.com ', role: 'view' } });
+    assert.deepEqual(invited.json.members, [{ email: 'cara@example.com', name: '', role: 'view', via: 'invite', joined: false }]);
+
+    // cara가 나중에 가입하면 노트가 보인다
+    const cara = await login(s.base, 'cara');
+    const got = await pullAs(s, cara);
+    assert.deepEqual(got.records.map((r) => r.id).sort(), ['n1', 's1']);
+    assert.equal(got.shares.withMe[0].role, 'view');
+    assert.equal((await call(s.base, 'POST', '/api/notes/n1/members', { token: cara, body: { email: 'x@example.com' } })).status, 403);
+
+    // 보기 권한: 보낸 것이 받아들여지지 않는다
+    const tried = await pushAs(s, cara, [stroke('s9', 'n1', 70)]);
+    assert.deepEqual(tried.json.refused, [{ kind: 'stroke', id: 's9' }]);
+    assert.equal((await pullAs(s, ann)).records.some((r) => r.id === 's9'), false);
+
+    // 권한을 편집으로 올리면 된다
+    await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'cara@example.com', role: 'edit' } });
+    await pushAs(s, cara, [stroke('s9', 'n1', 70)]);
+    assert.ok((await pullAs(s, ann)).records.some((r) => r.id === 's9'));
+
+    // 스스로 나갈 수 있다. 남을 내보낼 수는 없다
+    assert.equal((await call(s.base, 'DELETE', '/api/notes/n1/members', { token: cara, body: { email: 'someone@example.com' } })).status, 403);
+    assert.equal((await call(s.base, 'DELETE', '/api/notes/n1/members', { token: cara, body: { email: 'cara@example.com' } })).status, 200);
+    assert.deepEqual((await pullAs(s, cara)).shares.withMe, []);
+  });
+});
+
+test('공유: 같은 글 줄을 둘이 동시에 고치면 합쳐지고, 고친 것이 서로에게 바로 알려진다', async () => {
+  await withServer(async (s) => {
+    const ann = await login(s.base, 'ann');
+    const bob = await login(s.base, 'bob');
+    await pushAs(s, ann, [noteRec('n1'), lineRec('n1', 3, '자바 시험')]);
+    await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'bob@example.com' } });
+
+    const a = await openSocket(s.base, ann);
+    const b = await openSocket(s.base, bob);
+    await a.next(); // hello
+    await b.next();
+
+    // 둘 다 "자바 시험"을 보고 고쳤다: ann은 뒤에, bob은 앞에
+    await pushAs(s, ann, [lineRec('n1', 3, '자바 시험 3장', '자바 시험')]);
+    assert.equal((await b.next()).type, 'changed'); // bob에게 알림
+    await pushAs(s, bob, [lineRec('n1', 3, '12/10 자바 시험', '자바 시험')]);
+    assert.equal((await a.next()).type, 'changed'); // ann에게 알림
+    const line = (await pullAs(s, ann)).records.find((r) => r.kind === 'line');
+    assert.equal(line.data.t, '12/10 자바 시험 3장');
+    assert.equal((await pullAs(s, bob)).records.find((r) => r.kind === 'line').data.t, '12/10 자바 시험 3장');
+
+    // base를 보내지 않는 예전 앱은 지금처럼 나중 것이 이긴다
+    await pushAs(s, ann, [lineRec('n1', 3, '덮어씀')]);
+    assert.equal((await pullAs(s, bob)).records.find((r) => r.kind === 'line').data.t, '덮어씀');
+    a.ws.close();
+    b.ws.close();
+  });
+});
+
+test('접속 표시: 같은 노트를 보는 사람끼리만 커서가 전해지고, 볼 수 없는 노트의 방에는 못 들어간다', async () => {
+  await withServer(async (s) => {
+    const ann = await login(s.base, 'ann');
+    const bob = await login(s.base, 'bob');
+    const eve = await login(s.base, 'eve');
+    await pushAs(s, ann, [noteRec('n1')]);
+    await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'bob@example.com' } });
+    const a = await openSocket(s.base, ann);
+    const b = await openSocket(s.base, bob);
+    const e = await openSocket(s.base, eve);
+    await Promise.all([a.next(), b.next(), e.next()]); // hello
+    // 초대하면서 bob에게 간 알림은 흘려보낸다
+    const say = (sock, m) => sock.ws.send(JSON.stringify({ type: 'presence', ...m }));
+
+    say(a, { note: 'n1', x: 10, y: 20 });
+    say(e, { note: 'n1', x: 1, y: 1 }); // 볼 수 없는 사람
+    await new Promise((r) => setTimeout(r, 50));
+    say(b, { note: 'n1', x: 30.26, y: 40, typing: true });
+    // bob은 들어오자마자 먼저 와 있던 ann을 본다
+    const seen = await b.next();
+    assert.equal(seen.type, 'presence');
+    assert.equal(seen.user.name, 'ann');
+    assert.equal(seen.x, 10);
+    // ann은 bob의 커서를 본다
+    const cursor = await a.next();
+    assert.deepEqual([cursor.user.email, cursor.x, cursor.y, cursor.typing], ['bob@example.com', 30.3, 40, true]);
+    // bob이 노트를 닫으면 ann에게 "나갔다"가 간다
+    say(b, { note: null });
+    const gone = await a.next();
+    assert.equal(gone.gone, true);
+    assert.equal(gone.id, cursor.id);
+    // eve에게는 아무것도 가지 않았다
+    let leaked = false;
+    e.ws.on('message', () => (leaked = true));
+    say(a, { note: 'n1', x: 11, y: 21 });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(leaked, false);
+    for (const x of [a, b, e]) x.ws.close();
+  });
+});
+
+test('계정을 지우면 공유한 것과 공유받은 것이 모두 끊긴다', async () => {
+  await withServer(async (s) => {
+    const ann = await login(s.base, 'ann');
+    const bob = await login(s.base, 'bob');
+    await pushAs(s, ann, [noteRec('n1')]);
+    await pushAs(s, bob, [noteRec('b1')]);
+    await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'bob@example.com' } });
+    await call(s.base, 'POST', '/api/notes/b1/members', { token: bob, body: { email: 'ann@example.com' } });
+    await call(s.base, 'DELETE', '/api/me', { token: ann, body: { confirm: 'ann@example.com' } });
+    const left = await pullAs(s, bob);
+    assert.deepEqual(left.shares, { withMe: [], byMe: [] });
+    assert.deepEqual(left.records.map((r) => r.id), ['b1']);
+    // 같은 이메일로 다시 가입해도 예전 공유가 살아나지 않는다
+    const again = await login(s.base, 'ann');
+    assert.equal((await pullAs(s, again)).records.length, 0);
+  });
+});

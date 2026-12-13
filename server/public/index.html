@@ -121,6 +121,8 @@
         <button id="back" class="link" aria-label="노트 목록으로">←</button>
         <button id="fav" class="link" aria-pressed="false" aria-label="즐겨찾기" title="즐겨찾기">☆</button>
         <input id="title" placeholder="제목" aria-label="제목">
+        <span id="peers" aria-label="지금 같이 보고 있는 사람"></span>
+        <button id="open-share">공유</button>
         <select id="folder" aria-label="폴더" title="폴더"></select>
         <div id="tools" role="toolbar" aria-label="도구">
           <button data-tool="pen" aria-pressed="true">펜</button>
@@ -135,8 +137,9 @@
           <button id="delete-note" class="link danger">삭제</button>
         </div>
       </div>
+      <p id="shared-bar" hidden></p>
       <p id="trash-bar" hidden>휴지통에 있는 노트입니다. 30일 뒤 완전히 지워집니다. <button id="restore">되살리기</button></p>
-      <div id="paper-wrap"><canvas id="paper"></canvas><div id="typed"></div></div>
+      <div id="paper-wrap"><canvas id="paper"></canvas><div id="typed"></div><div id="cursors" aria-hidden="true"></div></div>
       <details id="text-panel" open>
         <summary>변환 텍스트 <small>손글씨 인식은 앱에서 합니다</small></summary>
         <ol id="lines"></ol>
@@ -144,6 +147,47 @@
     </div>
   </section>
 </div>
+<!-- 공유 창 -->
+<dialog id="share" aria-labelledby="share-title">
+  <form method="dialog" class="dialog-head">
+    <h2 id="share-title">노트 공유</h2>
+    <button class="link" aria-label="닫기">✕</button>
+  </form>
+  <p id="share-error" class="error" role="alert"></p>
+  <!-- 주인에게 보이는 부분 -->
+  <div id="share-owner">
+    <section>
+      <h3>링크로 초대</h3>
+      <label><span>링크가 있는 사람은 로그인하면 들어올 수 있음</span><input id="link-on" type="checkbox"></label>
+      <div id="link-box" hidden>
+        <label>들어온 사람의 권한
+          <select id="link-role"><option value="edit">편집</option><option value="view">보기만</option></select>
+        </label>
+        <p class="row"><input id="link-url" readonly aria-label="초대 링크"><button id="link-copy">복사</button></p>
+        <p><button id="link-renew" class="link">새 링크 만들기</button> <span class="muted">예전 링크는 못 쓰게 됩니다. 이미 들어온 사람은 그대로입니다.</span></p>
+      </div>
+    </section>
+    <section>
+      <h3>이메일로 초대</h3>
+      <form id="invite" class="row">
+        <input id="invite-email" type="email" placeholder="구글 계정 이메일" aria-label="초대할 이메일" required>
+        <select id="invite-role" aria-label="권한"><option value="edit">편집</option><option value="view">보기만</option></select>
+        <button>초대</button>
+      </form>
+      <p class="muted">메일은 보내지 않습니다. 그 이메일의 구글 계정으로 로그인하면 노트 목록에 나타납니다.</p>
+    </section>
+  </div>
+  <!-- 공유받은 사람에게 보이는 부분 -->
+  <section id="share-guest" hidden>
+    <p id="share-guest-text"></p>
+    <p><button id="share-leave" class="danger">이 노트에서 나가기</button></p>
+  </section>
+  <section>
+    <h3>같이 쓰는 사람</h3>
+    <ul id="members"></ul>
+  </section>
+</dialog>
+
 <!-- 설정 창 -->
 <dialog id="settings" aria-labelledby="settings-title">
   <form method="dialog" class="dialog-head">

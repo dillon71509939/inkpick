@@ -9,6 +9,36 @@ import { DatabaseSync } from 'node:sqlite';
 /** 받을 수 있는 레코드 종류 */
 export const KINDS = new Set(['note', 'stroke', 'line', 'folder', 'event', 'slot']);
 
+/** 한 노트를 같이 쓸 수 있는 사람 수(주인 제외) */
+export const MAX_MEMBERS = 20;
+
+/**
+ * 두 사람이 같은 글 줄을 동시에 고쳤을 때 합친다(3방향 병합).
+ *   base   두 사람이 고치기 전에 보던 글
+ *   theirs 서버에 먼저 도착한 글
+ *   mine   지금 도착한 글
+ * 각자 고친 곳을 "어디부터 어디까지를 무엇으로 바꿨다" 한 덩어리로 보고,
+ * 두 덩어리가 겹치지 않으면 둘 다 넣는다. 같은 자리에 둘 다 끼워 넣었으면 먼저 온 것 뒤에 붙인다.
+ * 같은 글자들을 서로 다르게 고쳤을 때만 나중에 온 것이 이긴다.
+ */
+export function merge3(base, theirs, mine) {
+  if (theirs === base || theirs === mine) return mine;
+  if (mine === base) return theirs;
+  const span = (next) => {
+    let p = 0;
+    while (p < base.length && p < next.length && base[p] === next[p]) p++;
+    let q = 0;
+    while (q < base.length - p && q < next.length - p && base[base.length - 1 - q] === next[next.length - 1 - q]) q++;
+    return { start: p, end: base.length - q, text: next.slice(p, next.length - q) };
+  };
+  const a = span(theirs);
+  const b = span(mine);
+  const join = (x, y) => base.slice(0, x.start) + x.text + base.slice(x.end, y.start) + y.text + base.slice(y.end);
+  if (a.end <= b.start) return join(a, b);
+  if (b.end <= a.start) return join(b, a);
+  return mine;
+}
+
 /** 한 사람이 쓸 수 있는 양을 넘었을 때 */
 export class QuotaError extends Error {}
 /** 가입할 수 있는 사람 수를 넘었을 때 */
@@ -48,6 +78,27 @@ export function openDb(path, limits = {}) {
     -- 사용자마다 지금 쓰고 있는 양(지우지 않은 레코드의 내용 길이 합)
     CREATE TABLE IF NOT EXISTS usage (owner_id INTEGER PRIMARY KEY REFERENCES user(id), bytes INTEGER NOT NULL);
 
+    -- 노트 공유. 공유한 노트의 레코드는 계속 주인의 것으로 저장되고, 여기 적힌 사람들도 읽고 쓸 수 있게 된다.
+    -- share: 노트마다 초대 링크 하나(켜고 끌 수 있다).  member: 그 노트를 같이 쓰는 사람(이메일로 구분)
+    CREATE TABLE IF NOT EXISTS share (
+      owner_id   INTEGER NOT NULL REFERENCES user(id),
+      note_id    TEXT NOT NULL,
+      token      TEXT NOT NULL UNIQUE,   -- 링크에 들어가는 긴 무작위 글자
+      link_on    INTEGER NOT NULL DEFAULT 0,
+      link_role  TEXT NOT NULL DEFAULT 'edit',
+      PRIMARY KEY (owner_id, note_id)
+    );
+    CREATE TABLE IF NOT EXISTS member (
+      owner_id   INTEGER NOT NULL REFERENCES user(id),
+      note_id    TEXT NOT NULL,
+      email      TEXT NOT NULL,          -- 소문자. 아직 가입하지 않은 사람도 초대할 수 있게 번호가 아니라 이메일로 적는다
+      role       TEXT NOT NULL,          -- 'edit' | 'view'
+      via        TEXT NOT NULL,          -- 'link'(링크로 들어옴) | 'invite'(주인이 이메일로 초대)
+      added_at   INTEGER NOT NULL,
+      PRIMARY KEY (owner_id, note_id, email)
+    );
+    CREATE INDEX IF NOT EXISTS member_email ON member(email);
+
     CREATE TABLE IF NOT EXISTS counter (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
     INSERT OR IGNORE INTO counter(name, value) VALUES ('seq', 0);
   `);
@@ -82,7 +133,36 @@ export class Store {
       usage: db.prepare('SELECT bytes FROM usage WHERE owner_id = ?'),
       usageScan: db.prepare('SELECT COALESCE(SUM(LENGTH(data)), 0) AS bytes FROM record WHERE owner_id = ? AND deleted = 0'),
       setUsage: db.prepare('INSERT INTO usage(owner_id, bytes) VALUES (?, ?) ON CONFLICT(owner_id) DO UPDATE SET bytes = excluded.bytes'),
-      since: db.prepare('SELECT * FROM record WHERE owner_id = ? AND seq > ? ORDER BY seq LIMIT ?'),
+      // 내 것 + 나와 공유된 노트의 레코드(노트 자체, 그 노트의 획과 줄)
+      since: db.prepare(`
+        SELECT r.* FROM record r
+        WHERE r.seq > ?2 AND (r.owner_id = ?1 OR EXISTS (
+          SELECT 1 FROM member m WHERE m.email = ?3 AND m.owner_id = r.owner_id
+            AND ((r.kind = 'note' AND r.id = m.note_id) OR r.note_id = m.note_id)))
+        ORDER BY r.seq LIMIT ?4`),
+      latestShared: db.prepare(`
+        SELECT COALESCE(MAX(r.seq), 0) AS latest FROM record r JOIN member m
+          ON m.owner_id = r.owner_id AND ((r.kind = 'note' AND r.id = m.note_id) OR r.note_id = m.note_id)
+        WHERE m.email = ?`),
+      userByEmail: db.prepare("SELECT * FROM user WHERE LOWER(email) = ? AND email != '' ORDER BY id LIMIT 1"),
+      share: db.prepare('SELECT * FROM share WHERE owner_id = ? AND note_id = ?'),
+      shareByToken: db.prepare('SELECT * FROM share WHERE token = ?'),
+      putShare: db.prepare(`
+        INSERT INTO share(owner_id, note_id, token, link_on, link_role) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(owner_id, note_id) DO UPDATE SET token = excluded.token, link_on = excluded.link_on, link_role = excluded.link_role`),
+      members: db.prepare('SELECT * FROM member WHERE owner_id = ? AND note_id = ? ORDER BY added_at'),
+      member: db.prepare('SELECT * FROM member WHERE owner_id = ? AND note_id = ? AND email = ?'),
+      membershipsOf: db.prepare('SELECT * FROM member WHERE email = ? ORDER BY added_at'),
+      membershipFor: db.prepare('SELECT * FROM member WHERE email = ? AND note_id = ? ORDER BY added_at LIMIT 1'),
+      putMember: db.prepare(`
+        INSERT INTO member(owner_id, note_id, email, role, via, added_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(owner_id, note_id, email) DO UPDATE SET role = excluded.role`),
+      dropMember: db.prepare('DELETE FROM member WHERE owner_id = ? AND note_id = ? AND email = ?'),
+      sharedByMe: db.prepare(`
+        SELECT s.note_id, s.link_on, (SELECT COUNT(*) FROM member m WHERE m.owner_id = s.owner_id AND m.note_id = s.note_id) AS members
+        FROM share s WHERE s.owner_id = ?`),
+      noteRecords: db.prepare("SELECT kind, id FROM record WHERE owner_id = ?1 AND ((kind = 'note' AND id = ?2) OR note_id = ?2)"),
+      bump: db.prepare('UPDATE record SET seq = ? WHERE owner_id = ? AND kind = ? AND id = ?'),
     };
   }
 
@@ -108,8 +188,134 @@ export class Store {
     return this.q.userById.get(id);
   }
 
+  /** 이 사람이 받을 수 있는 것 가운데 가장 큰 번호(자기 것 + 공유받은 노트). */
   latest(ownerId) {
-    return this.q.latest.get(ownerId).latest;
+    const own = this.q.latest.get(ownerId).latest;
+    const email = this.emailOf(ownerId);
+    return email ? Math.max(own, this.q.latestShared.get(email).latest) : own;
+  }
+
+  /** 공유에서 사람을 구분하는 데 쓰는 이메일(소문자). 이메일이 없는 계정은 공유를 쓸 수 없다. */
+  emailOf(userId) {
+    return (this.q.userById.get(userId)?.email ?? '').trim().toLowerCase();
+  }
+
+  userByEmail(email) {
+    return this.q.userByEmail.get(String(email).trim().toLowerCase());
+  }
+
+  // ------------------------------------------------------------------ 공유
+  /** 노트 레코드의 내용(없거나 지워졌으면 null) */
+  noteData(ownerId, noteId) {
+    const r = this.q.get.get(ownerId, 'note', noteId);
+    return r && r.deleted === 0 ? JSON.parse(r.data) : null;
+  }
+
+  /** 내 노트가 맞는가(레코드가 있고 지워지지 않았는가) */
+  ownsNote(ownerId, noteId) {
+    const r = this.q.get.get(ownerId, 'note', noteId);
+    return !!r && r.deleted === 0;
+  }
+
+  /**
+   * 이 사람이 이 노트에 대해 가진 권한. 내 노트면 주인, 공유받았으면 그 권한, 아니면 null.
+   * 돌려주는 값: { ownerId, role: 'owner' | 'edit' | 'view' }
+   */
+  access(userId, noteId) {
+    if (this.q.get.get(userId, 'note', noteId)) return { ownerId: userId, role: 'owner' };
+    const email = this.emailOf(userId);
+    const m = email ? this.q.membershipFor.get(email, noteId) : null;
+    return m ? { ownerId: m.owner_id, role: m.role } : null;
+  }
+
+  /** 노트의 공유 설정(주인이 본다). 링크를 한 번도 만들지 않았으면 token은 빈 글자. */
+  shareInfo(ownerId, noteId) {
+    const s = this.q.share.get(ownerId, noteId);
+    return {
+      link: { on: !!s?.link_on, role: s?.link_role ?? 'edit', token: s?.token ?? '' },
+      members: this.q.members.all(ownerId, noteId).map((m) => {
+        const u = this.q.userByEmail.get(m.email);
+        return { email: m.email, name: u?.name ?? '', role: m.role, via: m.via, joined: !!u };
+      }),
+    };
+  }
+
+  /** 초대 링크를 켜거나 끄고, 권한을 정한다. [token]을 주면 링크를 새로 만든다(예전 링크는 못 쓰게 된다). */
+  setLink(ownerId, noteId, { on, role, token }) {
+    const old = this.q.share.get(ownerId, noteId);
+    this.q.putShare.run(ownerId, noteId, token ?? old?.token ?? '', on ? 1 : 0, role === 'view' ? 'view' : 'edit');
+  }
+
+  shareByToken(token) {
+    return this.q.shareByToken.get(token);
+  }
+
+  /**
+   * 노트에 사람을 넣는다(링크로 들어왔거나, 주인이 이메일로 초대했거나).
+   * 새로 들어온 사람이 예전 내용까지 받아 가도록 그 노트의 레코드에 번호를 새로 매긴다
+   * (기기는 "N번 뒤"만 받아 가기 때문에, 번호가 예전 것이면 새 사람에게 가지 않는다).
+   */
+  addMember(ownerId, noteId, email, role, via) {
+    const clean = String(email).trim().toLowerCase();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const had = this.q.member.get(ownerId, noteId, clean);
+      if (!had && this.q.members.all(ownerId, noteId).length >= MAX_MEMBERS) {
+        throw new Error(`한 노트는 ${MAX_MEMBERS}명까지 같이 쓸 수 있습니다.`);
+      }
+      this.q.putMember.run(ownerId, noteId, clean, role === 'view' ? 'view' : 'edit', via, Date.now());
+      if (!this.q.share.get(ownerId, noteId)) this.q.putShare.run(ownerId, noteId, '', 0, 'edit');
+      if (!had) this.resequence(ownerId, noteId);
+      this.db.exec('COMMIT');
+      return !had;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  removeMember(ownerId, noteId, email) {
+    return this.q.dropMember.run(ownerId, noteId, String(email).trim().toLowerCase()).changes > 0;
+  }
+
+  /** 노트 하나의 모든 레코드에 번호를 새로 매긴다(내용은 그대로). 돌려주는 값: 가장 큰 새 번호. */
+  resequence(ownerId, noteId) {
+    let last = 0;
+    for (const r of this.q.noteRecords.all(ownerId, noteId)) {
+      last = this.q.nextSeq.get().value;
+      this.q.bump.run(last, ownerId, r.kind, r.id);
+    }
+    return last;
+  }
+
+  /** 이 노트를 같이 쓰는 사람들의 사용자 번호(가입한 사람만, 주인 포함). 알림을 보낼 때 쓴다. */
+  audience(ownerId, noteId) {
+    const ids = new Set([ownerId]);
+    for (const m of this.q.members.all(ownerId, noteId)) {
+      const u = this.q.userByEmail.get(m.email);
+      if (u) ids.add(u.id);
+    }
+    return ids;
+  }
+
+  /**
+   * 기기가 알아야 할 공유 상태 전체(작아서 매번 통째로 준다).
+   *   withMe: 내가 공유받은 노트들 — 여기서 빠진 노트는 기기에서 치운다
+   *   byMe:   내가 공유한 노트들 — 목록에 "공유 중" 표시
+   */
+  shares(userId) {
+    const email = this.emailOf(userId);
+    const withMe = !email
+      ? []
+      : this.q.membershipsOf.all(email).map((m) => {
+          const o = this.q.userById.get(m.owner_id);
+          return { noteId: m.note_id, role: m.role, owner: { name: o?.name ?? '', email: o?.email ?? '' } };
+        });
+    const byMe = this.q.sharedByMe
+      .all(userId)
+      .filter((s) => s.members > 0 || s.link_on)
+      .map((s) => ({ noteId: s.note_id, members: s.members, link: !!s.link_on }));
+    return { withMe, byMe };
   }
 
   /** 이 사람이 지금 쓰고 있는 양(바이트에 가까운 글자 수). 기록이 없으면 한 번 세어서 적어 둔다. */
@@ -137,7 +343,15 @@ export class Store {
         const old = this.q.get.get(ownerId, r.kind, r.id);
         const deleted = r.deleted ? 1 : 0;
         // 지운 레코드는 내용을 비운다(자리를 돌려준다). "지워졌다"는 표시만 남는다
-        const data = deleted ? '{}' : JSON.stringify(r.data ?? {});
+        let body = r.data ?? {};
+        // 글 줄을 두 사람이 동시에 고쳤으면 합친다. 기기는 "고치기 전에 보던 글"(base)을 같이 보낸다
+        if (!deleted && r.kind === 'line' && typeof r.base === 'string' && old && old.deleted === 0) {
+          const theirs = JSON.parse(old.data).t;
+          if (typeof theirs === 'string' && typeof body.t === 'string' && theirs !== r.base) {
+            body = { ...body, t: merge3(r.base, theirs, body.t) };
+          }
+        }
+        const data = deleted ? '{}' : JSON.stringify(body);
         // 내용이 그대로면 번호를 새로 매기지 않는다(같은 것을 두 번 보내도 다른 기기가 다시 받지 않는다)
         if (old && old.data === data && old.deleted === deleted && (old.note_id ?? null) === (r.noteId ?? null)) {
           applied.push({ kind: r.kind, id: r.id, seq: old.seq });
@@ -146,7 +360,7 @@ export class Store {
         used += (deleted ? 0 : data.length) - (old && old.deleted === 0 ? old.data.length : 0);
         const seq = this.q.nextSeq.get().value;
         this.q.upsert.run(ownerId, r.kind, r.id, r.noteId ?? null, data, deleted, seq, now, device);
-        applied.push({ kind: r.kind, id: r.id, seq });
+        applied.push({ kind: r.kind, id: r.id, seq, fresh: true });
       }
       // 늘어나는 저장만 막는다. 지우거나 줄이는 것은 가득 찬 뒤에도 된다(그래야 자리를 비울 수 있다)
       if (this.quotaBytes > 0 && used > this.quotaBytes && used > before) {
@@ -170,6 +384,11 @@ export class Store {
     try {
       this.db.prepare('DELETE FROM record WHERE owner_id = ?').run(ownerId);
       this.db.prepare('DELETE FROM usage WHERE owner_id = ?').run(ownerId);
+      // 내가 공유한 것, 내가 공유받은 것도 모두 끊는다
+      const email = this.emailOf(ownerId);
+      this.db.prepare('DELETE FROM member WHERE owner_id = ?').run(ownerId);
+      this.db.prepare('DELETE FROM share WHERE owner_id = ?').run(ownerId);
+      if (email) this.db.prepare('DELETE FROM member WHERE email = ?').run(email);
       this.db.prepare('DELETE FROM user WHERE id = ?').run(ownerId);
       this.db.exec('COMMIT');
     } catch (e) {
@@ -180,7 +399,7 @@ export class Store {
 
   /** [since]번 뒤에 바뀐 레코드를 번호 순서로. 지워진 것도 "지워졌다"는 표시로 온다. */
   pull(ownerId, since, limit = 500) {
-    const rows = this.q.since.all(ownerId, since, limit + 1);
+    const rows = this.q.since.all(ownerId, since, this.emailOf(ownerId), limit + 1);
     const more = rows.length > limit;
     const records = rows.slice(0, limit).map((r) => ({
       kind: r.kind,
@@ -192,6 +411,6 @@ export class Store {
       updatedAt: r.updated_at,
       device: r.device,
     }));
-    return { records, more, latest: this.latest(ownerId) };
+    return { records, more, latest: this.latest(ownerId), shares: this.shares(ownerId) };
   }
 }

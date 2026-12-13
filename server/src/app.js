@@ -6,10 +6,15 @@
 //   POST /api/sync          레코드 저장 → 같은 계정의 다른 기기에 "바뀌었다"고 알림
 //   POST /api/ws-ticket     WebSocket 입장권
 //   WS   /ws?ticket=…       서버가 먼저 말할 수 있는 통로. 내용은 싣지 않고 "N번까지 생겼다"만 알린다
+//   GET/POST /api/notes/:id/share            공유 설정 보기 / 초대 링크 켜고 끄기
+//   POST/DELETE /api/notes/:id/members       이메일로 초대 / 내보내기(본인이 부르면 나가기)
+//   POST /api/join                           초대 링크로 들어가기
 //   그 밖의 주소            public 폴더의 웹페이지
+//
+// 공유한 노트의 레코드는 계속 주인의 것으로 저장된다. 같이 쓰는 사람이 보낸 레코드는 서버가 주인의 자리에 넣는다.
 import http from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { KINDS, QuotaError, UserLimitError } from './db.js';
@@ -18,6 +23,9 @@ const MAX_BODY = 8 * 1024 * 1024; // 요청 하나의 최대 크기
 const MAX_RECORDS = 2000; // 한 번에 보낼 수 있는 레코드 수
 const MAX_RECORD_BYTES = 512 * 1024; // 레코드 하나의 최대 크기
 const ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/;
+/** 같이 쓰는 사람이 바꿀 수 없는 노트 정보(주인의 정리 방식): 폴더, 즐겨찾기, 휴지통 */
+const OWNER_FIELDS = ['subject', 'fav', 'trashedAt'];
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -52,12 +60,19 @@ export function validateRecords(records) {
       throw new HttpError(400, 'data는 객체여야 합니다.');
     }
     if (JSON.stringify(r.data ?? {}).length > MAX_RECORD_BYTES) throw new HttpError(413, '레코드 하나가 너무 큽니다.');
+    if (r.base != null && (typeof r.base !== 'string' || r.base.length > MAX_RECORD_BYTES)) {
+      throw new HttpError(400, 'base가 잘못됐습니다.');
+    }
   }
 }
 
 export function createApp({ store, auth, publicDir, devLogin = false, googleClientIds = [], version = 'dev', log = () => {} }) {
   /** 사용자 번호 → 열려 있는 연결들 */
   const sockets = new Map();
+
+  /** "주인번호:노트id" → 그 노트를 지금 열어 보고 있는 연결들(누가 보고 있는지, 커서가 어디 있는지 전할 때 쓴다) */
+  const rooms = new Map();
+  let nextConnection = 1;
 
   function notify(userId, latest, device) {
     const set = sockets.get(userId);
@@ -66,6 +81,74 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
     for (const ws of set) {
       if (ws.readyState === ws.OPEN) ws.send(message);
     }
+  }
+
+  /** 공유 상태가 바뀐 사람에게 "다시 받아 가라"고 알린다(번호는 그대로일 수 있으므로 따로 알린다). */
+  function notifyShares(userId) {
+    for (const ws of sockets.get(userId) ?? []) {
+      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: 'shares' }));
+    }
+  }
+
+  /** 같은 노트를 보고 있는 다른 연결들에게 말을 전한다. */
+  function relay(ws, message) {
+    const text = JSON.stringify(message);
+    for (const other of rooms.get(ws.room) ?? []) {
+      if (other !== ws && other.readyState === other.OPEN) other.send(text);
+    }
+  }
+
+  function leaveRoom(ws) {
+    if (!ws.room) return;
+    relay(ws, { type: 'presence', note: ws.roomNote, id: ws.connection, gone: true });
+    const set = rooms.get(ws.room);
+    set?.delete(ws);
+    if (set && set.size === 0) rooms.delete(ws.room);
+    ws.room = null;
+    ws.roomNote = null;
+  }
+
+  /**
+   * 기기가 WebSocket으로 보내는 말. 저장할 것은 여기로 오지 않는다(저장은 POST /api/sync로만).
+   *   { type: 'presence', note, x, y, typing }  내가 이 노트를 보고 있고, 커서가 여기 있다
+   *   { type: 'presence', note: null }           노트를 닫았다
+   */
+  function onSocketMessage(ws, raw) {
+    let m;
+    try {
+      m = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    if (m?.type !== 'presence') return;
+    const note = typeof m.note === 'string' && ID_RE.test(m.note) ? m.note : null;
+    if (note !== ws.roomNote) {
+      leaveRoom(ws);
+      const access = note ? store.access(ws.userId, note) : null;
+      if (!access) return; // 볼 수 없는 노트의 방에는 들어가지 못한다
+      ws.room = `${access.ownerId}:${note}`;
+      ws.roomNote = note;
+      let set = rooms.get(ws.room);
+      if (!set) rooms.set(ws.room, (set = new Set()));
+      // 먼저 와 있던 사람들을 새로 온 사람에게 알려 준다
+      for (const other of set) {
+        if (other.last) ws.send(JSON.stringify(other.last));
+      }
+      set.add(ws);
+    }
+    if (!ws.room) return;
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
+    const user = store.user(ws.userId);
+    ws.last = {
+      type: 'presence',
+      note,
+      id: ws.connection,
+      user: { name: user?.name ?? '', email: user?.email ?? '' },
+      x: num(m.x),
+      y: num(m.y),
+      typing: m.typing === true,
+    };
+    relay(ws, ws.last);
   }
 
   async function readJson(req) {
@@ -158,11 +241,156 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       const body = await readJson(req);
       validateRecords(body.records);
       const device = String(body.device ?? '').slice(0, 60);
-      const before = store.latest(user.id);
-      const applied = store.push(user.id, body.records, device); // 저장이 끝난 뒤에만 답하고 알린다
-      const latest = store.latest(user.id);
-      if (latest !== before) notify(user.id, latest, device);
-      return send(res, 200, { applied, latest });
+
+      // 레코드마다 누구의 자리에 저장할지 정한다. 보통은 내 자리, 공유받은 노트의 것은 주인의 자리.
+      const groups = new Map(); // 주인 번호 → 레코드들
+      const touched = new Map(); // "주인:노트" → [주인, 노트]  (알릴 사람을 찾을 때 쓴다)
+      const refused = [];
+      const accessCache = new Map();
+      for (const r of body.records) {
+        const noteId = r.kind === 'note' ? r.id : r.kind === 'stroke' || r.kind === 'line' ? (r.noteId ?? null) : null;
+        let ownerId = user.id;
+        let record = r;
+        if (noteId) {
+          if (!accessCache.has(noteId)) accessCache.set(noteId, store.access(user.id, noteId));
+          const access = accessCache.get(noteId);
+          if (access && access.role !== 'owner') {
+            // 보기 권한이면 받지 않는다. 같이 쓰는 사람은 노트를 지우거나 주인의 정리 방식을 바꿀 수 없다
+            if (access.role === 'view' || (r.kind === 'note' && r.deleted)) {
+              refused.push({ kind: r.kind, id: r.id });
+              continue;
+            }
+            ownerId = access.ownerId;
+            if (r.kind === 'note') {
+              const current = store.noteData(ownerId, r.id) ?? {};
+              const data = { ...(r.data ?? {}) };
+              for (const f of OWNER_FIELDS) {
+                if (f in current) data[f] = current[f];
+                else delete data[f];
+              }
+              record = { ...r, data };
+            }
+          }
+          touched.set(`${ownerId}:${noteId}`, [ownerId, noteId]);
+        }
+        if (!groups.has(ownerId)) groups.set(ownerId, []);
+        groups.get(ownerId).push(record);
+      }
+
+      const applied = [];
+      let top = 0;
+      for (const [ownerId, records] of groups) {
+        for (const a of store.push(ownerId, records, device)) {
+          applied.push(a);
+          if (a.fresh) top = Math.max(top, a.seq);
+        }
+      }
+      // 저장이 끝난 뒤에만 알린다: 나(다른 기기)와, 바뀐 노트를 같이 쓰는 사람들
+      if (top > 0) {
+        const audience = new Set([user.id]);
+        for (const [ownerId, noteId] of touched.values()) {
+          for (const id of store.audience(ownerId, noteId)) audience.add(id);
+        }
+        for (const id of audience) notify(id, top, device);
+      }
+      return send(res, 200, { applied: applied.map(({ fresh, ...a }) => a), latest: store.latest(user.id), refused });
+    }
+
+    // ---------------------------------------------------------------- 공유
+    const noteRoute = /^\/api\/notes\/([A-Za-z0-9_.:-]{1,80})\/(share|members)$/.exec(url.pathname);
+    if (noteRoute) {
+      const user = await requireUser(req);
+      const [, noteId, what] = noteRoute;
+      const access = store.access(user.id, noteId);
+      if (!access) throw new HttpError(404, '없는 노트이거나 볼 수 없는 노트입니다.');
+      const isOwner = access.role === 'owner';
+      const myEmail = store.emailOf(user.id);
+      const info = () => {
+        const s = store.shareInfo(access.ownerId, noteId);
+        const owner = store.user(access.ownerId);
+        // 링크 글자는 주인에게만 보여 준다
+        return { role: access.role, owner: { name: owner?.name ?? '', email: owner?.email ?? '' }, link: isOwner ? s.link : { on: s.link.on, role: s.link.role }, members: s.members };
+      };
+
+      if (what === 'share' && req.method === 'GET') return send(res, 200, info());
+
+      // 초대 링크 켜기·끄기·권한·새로 만들기
+      if (what === 'share' && req.method === 'POST') {
+        if (!isOwner) throw new HttpError(403, '노트의 주인만 바꿀 수 있습니다.');
+        if (!myEmail) throw new HttpError(400, '이메일이 없는 계정은 공유를 쓸 수 없습니다.');
+        const { on, role, renew } = await readJson(req);
+        const current = store.shareInfo(user.id, noteId).link;
+        const turnOn = on ?? current.on;
+        store.setLink(user.id, noteId, {
+          on: turnOn,
+          role: role ?? current.role,
+          // 처음 켜거나 "새 링크"를 누르면 새 글자를 만든다. 예전 링크로는 더 들어올 수 없다
+          token: renew || (turnOn && !current.token) ? randomBytes(24).toString('base64url') : undefined,
+        });
+        notifyShares(user.id);
+        return send(res, 200, info());
+      }
+
+      // 이메일로 초대(주인만). 메일은 보내지 않는다: 그 이메일의 구글 계정으로 로그인하면 노트가 보인다
+      if (what === 'members' && req.method === 'POST') {
+        if (!isOwner) throw new HttpError(403, '노트의 주인만 초대할 수 있습니다.');
+        if (!myEmail) throw new HttpError(400, '이메일이 없는 계정은 공유를 쓸 수 없습니다.');
+        const { email, role } = await readJson(req);
+        const clean = String(email ?? '').trim().toLowerCase();
+        if (!EMAIL_RE.test(clean)) throw new HttpError(400, '이메일 주소를 확인해 주세요.');
+        if (clean === myEmail) throw new HttpError(400, '자기 자신은 초대할 수 없습니다.');
+        try {
+          store.addMember(user.id, noteId, clean, role, 'invite');
+        } catch (e) {
+          throw new HttpError(400, e.message);
+        }
+        const invited = store.userByEmail(clean);
+        if (invited) notify(invited.id, store.latest(invited.id), '');
+        notifyShares(user.id);
+        return send(res, 200, info());
+      }
+
+      // 내보내기(주인) 또는 나가기(본인)
+      if (what === 'members' && req.method === 'DELETE') {
+        const { email } = await readJson(req);
+        const clean = String(email ?? '').trim().toLowerCase();
+        if (!isOwner && clean !== myEmail) throw new HttpError(403, '노트의 주인만 다른 사람을 내보낼 수 있습니다.');
+        store.removeMember(access.ownerId, noteId, clean);
+        const gone = store.userByEmail(clean);
+        if (gone) {
+          notifyShares(gone.id);
+          // 그 노트를 보고 있던 연결은 방에서 내보낸다
+          for (const ws of sockets.get(gone.id) ?? []) {
+            if (ws.room === `${access.ownerId}:${noteId}`) leaveRoom(ws);
+          }
+        }
+        notifyShares(access.ownerId);
+        return send(res, 200, isOwner ? info() : { ok: true });
+      }
+      throw new HttpError(404, '없는 주소입니다.');
+    }
+
+    // 초대 링크로 들어가기. 로그인한 사람만, 링크가 켜져 있을 때만
+    if (route === 'POST /api/join') {
+      const user = await requireUser(req);
+      const { token } = await readJson(req);
+      const share = typeof token === 'string' && token.length >= 16 ? store.shareByToken(token) : null;
+      if (!share || !share.link_on || !store.ownsNote(share.owner_id, share.note_id)) {
+        throw new HttpError(404, '쓸 수 없는 초대 링크입니다. 꺼졌거나 새 링크로 바뀌었을 수 있습니다.');
+      }
+      if (share.owner_id === user.id) return send(res, 200, { noteId: share.note_id, role: 'owner' });
+      const email = store.emailOf(user.id);
+      if (!email) throw new HttpError(400, '이메일이 없는 계정은 공유를 쓸 수 없습니다.');
+      const existing = store.access(user.id, share.note_id);
+      if (existing?.ownerId === share.owner_id) return send(res, 200, { noteId: share.note_id, role: existing.role }); // 이미 들어와 있다(권한은 그대로)
+      try {
+        store.addMember(share.owner_id, share.note_id, email, share.link_role, 'link');
+      } catch (e) {
+        throw new HttpError(400, e.message);
+      }
+      notify(user.id, store.latest(user.id), '');
+      notifyShares(share.owner_id);
+      return send(res, 200, { noteId: share.note_id, role: share.link_role });
     }
 
     if (route === 'POST /api/ws-ticket') {
@@ -259,9 +487,12 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       if (!set) sockets.set(userId, (set = new Set()));
       set.add(ws);
       ws.isAlive = true;
+      ws.userId = userId;
+      ws.connection = nextConnection++;
       ws.on('pong', () => (ws.isAlive = true));
-      ws.on('message', () => {}); // 기기가 보내는 말은 쓰지 않는다(저장은 POST /api/sync로만)
+      ws.on('message', (raw) => onSocketMessage(ws, raw)); // 저장할 것은 오지 않는다. "보고 있다"는 말만 온다
       ws.on('close', () => {
+        leaveRoom(ws);
         set.delete(ws);
         if (set.size === 0) sockets.delete(userId);
       });
