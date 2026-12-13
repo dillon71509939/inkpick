@@ -204,7 +204,19 @@ void main() {
       final r = p('담주 목 운영체제 과제');
       expect(r.subject, isNull);
       expect(r.subjectHint, '운영체제');
-      expect(r.title, '과제 제출'); // 추측한 낱말은 제목에 넣지 않는다
+      expect(r.title, '운영체제 과제 제출'); // 사전에 없어도 줄에 적힌 이름은 제목에 쓴다(폴더 연결은 하지 않는다)
+    });
+    test('두 줄에 나눠 쓴 일정: 날짜와 과목은 윗줄에서, 시각과 종류는 아랫줄에서', () {
+      final head = p('담주 월요일 인공지능학개론');
+      expect(head.subjectHint, '인공지능학개론');
+      final own = p('오전 9시30분 시험시작');
+      expect(own.subjectHint, isNull); // "시작", "오전"은 과목 이름이 아니다
+      final r = own.inheritDate(<ParseResult>[head]);
+      expect(r.isSuggestible, isTrue);
+      expect(r.date!.hour * 60 + r.date!.minute, 9 * 60 + 30);
+      expect(r.title, '인공지능학개론 시험');
+      // 아랫줄에 과목이 따로 있으면 그것을 쓴다
+      expect(p('오후 2시 자바 퀴즈').inheritDate(<ParseResult>[head]).title, '자바프로그래밍 퀴즈');
     });
     test('문장 끝말은 과목 후보가 아니다', () {
       expect(p('다음 주 화요일 퀴즈 봅니다.').subjectHint, isNull);

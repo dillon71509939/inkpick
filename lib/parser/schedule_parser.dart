@@ -78,14 +78,26 @@ class ParseResult {
       if (++seen > 8) break;
       final d = p.date;
       if (d == null || p.isRange) continue;
-      return copyWith(date: DateTime(d.year, d.month, d.day, minutes ~/ 60, minutes % 60), hasTime: true);
+      // 과목도 그 줄에서 이어받는다: "담주 월요일 인공지능개론" 아래의 "오전 9시30분 시험" → 인공지능개론 시험.
+      // 이 줄에 과목(또는 과목으로 보이는 낱말)이 따로 있으면 그것을 쓴다.
+      final mine = subject != null || subjectHint != null;
+      return copyWith(
+        date: DateTime(d.year, d.month, d.day, minutes ~/ 60, minutes % 60),
+        hasTime: true,
+        subject: mine ? null : p.subject,
+        subjectHint: mine || p.subject != null ? null : p.subjectHint,
+      );
     }
     return this;
   }
 
-  /// 일정 제목. 사전에서 찾은 과목만 붙인다(추측한 낱말은 사용자가 고른 뒤에만 쓴다).
-  String get title {
-    final s = subject?.name ?? '';
+  /// 일정 제목: "과목 + 종류". 과목 사전에 없는 낱말이라도 줄에 적힌 이름(subjectHint)이 있으면 제목에는 그대로 쓴다
+  /// ("인공지능개론 시험"). 과목 폴더와 연결하는 것은 사전에 있는 과목일 때만 한다.
+  String get title => titleFor(subject);
+
+  /// [chosen] 과목으로 만든 제목. 과목이 없으면 줄에 적힌 이름을 쓴다.
+  String titleFor(Subject? chosen, {bool useHint = true}) {
+    final s = chosen?.name ?? (useHint ? subjectHint : null) ?? '';
     final t = type?.label ?? '';
     if (s.isEmpty) return t;
     if (t.isEmpty) return s;
@@ -104,6 +116,7 @@ class ParseResult {
     bool? hasTime,
     EventType? type,
     Subject? subject,
+    String? subjectHint,
     String? dateExpr,
     bool? fromTitle,
   }) =>
@@ -114,7 +127,7 @@ class ParseResult {
         hasTime: hasTime ?? this.hasTime,
         type: type ?? this.type,
         subject: subject ?? this.subject,
-        subjectHint: subjectHint,
+        subjectHint: subjectHint ?? this.subjectHint,
         dateExpr: dateExpr ?? this.dateExpr,
         typeExpr: typeExpr,
         isRange: isRange,
@@ -480,6 +493,7 @@ class ScheduleParser {
   static const Set<String> _fillers = {
     '까지', '부터', '제출', '범위', '있음', '없음', '공지', '안내', '수업', '시간', '교수님', '이번', '다음', '오늘', '내일',
     '실시', '준비', '예정', '진행', '참고', '필수', '완료', '확인', '변경', '장소', '강의실',
+    '시작', '종료', '마감', '일정', '오전', '오후', '아침', '저녁', '점심', '정규', '온라인', '대면', '중요', '주의', '기한',
   };
   static const List<String> _verbEndings = ['니다', '세요', '어요', '아요', '해요', '했음', '바람'];
   static const List<String> _particles = ['까지', '부터', '에서', '은', '는', '이', '가', '을', '를', '의', '에', '도', '과', '와'];

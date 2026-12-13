@@ -209,8 +209,9 @@ class ScheduleService {
 
     final type = r.type ?? EventType.other;
     final date = r.date ?? r.today;
-    final subjectName = subject?.name ?? '';
-    final title = subjectName.isEmpty ? type.label : '$subjectName ${type.label}';
+    // 과목 사전에 없는 이름도 줄에 적혀 있으면 제목에 쓴다. 사용자가 '과목 없음'을 고른 경우는 빼고
+    final named = r.titleFor(subject, useHint: !(subjectChosen && chosenSubject == null));
+    final title = r.type == null ? (named.isEmpty ? type.label : '$named ${type.label}') : named;
 
     final event = ScheduleEvent(
       noteId: noteId,
@@ -266,7 +267,8 @@ class ScheduleService {
     if (subject != null) {
       e.title = '${subject.name} ${type.label}';
     } else if (e.subjectId == null) {
-      e.title = type.label;
+      final named = r.titleFor(null);
+      e.title = r.type == null ? type.label : named;
     }
     await saveEvent(e, settings: settings);
   }
