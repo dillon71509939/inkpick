@@ -207,3 +207,38 @@ int assignLine({
   }
   return natural;
 }
+
+/// 한 줄의 획을 "읽는 순서"(왼쪽 → 오른쪽)로 늘어놓는다. 인식기에 넘기기 전에 쓴다.
+///
+/// 인식기는 획이 쓰인 순서대로 글자를 읽는다. 그래서 줄 가운데를 지우고 다시 쓰면
+/// 나중에 쓴 글자가 문장 맨 뒤에 붙는다. 이것을 막으려고:
+/// 1. 획을 쓴 시각 순으로 놓는다.
+/// 2. 이어서 쓴 묶음으로 나눈다. 앞 획보다 글자 하나 너비 넘게 **왼쪽으로 되돌아가** 시작한 획에서 새 묶음이 시작된다
+///    (받침처럼 한 글자 안에서 조금 되돌아가는 것은 같은 묶음).
+/// 3. 묶음을 차례로, 이미 놓인 획들 가운데 **자기 왼쪽 끝이 들어갈 자리**에 통째로 끼워 넣는다.
+///
+/// 평소처럼 왼쪽에서 오른쪽으로 쓴 줄은 묶음이 하나라 순서가 바뀌지 않는다.
+List<InkStroke> orderForReading(List<InkStroke> strokes, double rowHeight) {
+  if (strokes.length < 2) return strokes;
+  int start(InkStroke s) => s.points.isEmpty ? 0 : s.points.first.t;
+  final byTime = [...strokes]..sort((a, b) => start(a).compareTo(start(b)));
+  final back = rowHeight * 0.9; // 글자 하나쯤의 너비
+  final runs = <List<InkStroke>>[];
+  for (final s in byTime) {
+    if (runs.isNotEmpty && s.maxX >= runs.last.last.minX - back) {
+      runs.last.add(s);
+    } else {
+      runs.add([s]);
+    }
+  }
+  if (runs.length == 1) return byTime;
+  final out = <InkStroke>[...runs.first];
+  for (final run in runs.skip(1)) {
+    final left = run.map((s) => s.minX).reduce(math.min);
+    // 이 묶음의 왼쪽 끝보다 오른쪽에서 시작하는 첫 획 앞에 넣는다
+    var at = out.indexWhere((s) => s.minX > left);
+    if (at < 0) at = out.length;
+    out.insertAll(at, run);
+  }
+  return out;
+}

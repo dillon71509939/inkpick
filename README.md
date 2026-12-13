@@ -5,7 +5,7 @@
 
 - 앱 내려받기: [Releases](https://github.com/dillon71509939/inkpick/releases/latest)의 `inkpick-v버전-nokey.apk`
 - 웹: <https://memo.eskr.co.kr>
-- 버전: v1.9.2 (2026-12-13). 버전별 변경 내용은 [CHANGES.md](CHANGES.md)
+- 버전: v1.9.3 (2026-12-13). 버전별 변경 내용은 [CHANGES.md](CHANGES.md)
 
 ## 1. 앱 소개
 

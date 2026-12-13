@@ -1061,7 +1061,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   }
 
   Future<void> _recognizeRow(int row, {required bool realtime}) async {
-    final strokes = _strokesOfRow(row);
+    // 읽는 순서로 넘긴다: 줄 가운데를 지우고 다시 쓴 글자가 문장 맨 뒤로 가지 않게
+    final strokes = orderForReading(_strokesOfRow(row), _note.rowHeight);
     if (strokes.isEmpty) {
       // 획을 모두 지운 줄: 직접 입력한 글이 아니면 텍스트도 지운다
       final line = _note.lines[row];

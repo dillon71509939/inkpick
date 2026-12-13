@@ -76,12 +76,22 @@ class InkRecognizerService {
     try {
       final recognizer = _recognizer ??= mlkit.DigitalInkRecognizer(languageCode: languageCode);
 
+      // 획은 읽는 순서(왼쪽 → 오른쪽)로 받는다. 줄 가운데를 나중에 고쳐 쓴 경우 실제 시각은 뒤죽박죽이므로,
+      // 그때는 "이 순서대로 이어서 쓴 것"처럼 시각을 다시 매긴다(획 안의 빠르기는 그대로 둔다).
+      var inOrder = true;
+      for (var i = 1; i < strokes.length && inOrder; i++) {
+        final a = strokes[i - 1].points, b = strokes[i].points;
+        if (a.isNotEmpty && b.isNotEmpty && b.first.t < a.last.t) inOrder = false;
+      }
       final inkStrokes = <mlkit.Stroke>[];
+      var clock = 0; // 다시 매길 때 다음 획이 시작할 시각
       for (final s in strokes) {
         final stroke = mlkit.Stroke();
+        final t0 = s.points.isEmpty ? 0 : s.points.first.t;
         stroke.points = [
-          for (final p in s.points) mlkit.StrokePoint(x: p.x, y: p.y - offsetY, t: p.t)
+          for (final p in s.points) mlkit.StrokePoint(x: p.x, y: p.y - offsetY, t: inOrder ? p.t : clock + (p.t - t0))
         ];
+        if (s.points.isNotEmpty) clock += (s.points.last.t - t0) + 150;
         inkStrokes.add(stroke);
       }
       final ink = mlkit.Ink();
