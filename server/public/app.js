@@ -40,6 +40,7 @@ const state = {
   drawing: null, // 긋고 있는 획
   query: '',
   images: new Map(), // 노트 id → (그림 id → { x, y, w, h, src })
+  docTab: 'text', // 문서 칸에서 보는 것: 글(text) 또는 앱이 만든 AI 정리본(ai)
   sel: { lines: new Set(), strokes: new Set(), images: new Set() }, // 선택 도구로 고른 글 줄(줄 번호), 획(id), 그림(id)
   drag: null, // 끌고 있는 것: { kind: 'move' | 'marquee', … }
   doc: (() => { try { return (localStorage.getItem('inkpick.doc') ?? (innerWidth > 1080 ? '1' : '0')) === '1'; } catch { return false; } })(), // 문서를 옆에 펼쳤는가
@@ -393,11 +394,16 @@ async function signIn(url, body) {
   }
 }
 
+/** 이름의 첫 글자(동그란 표시에 쓴다). */
+const initialOf = (user) => [...(user?.name || user?.email || '?').trim()][0]?.toUpperCase() ?? '?';
+
 async function enter(user) {
   state.user = user;
   $('login').hidden = true;
   $('app').hidden = false;
-  $('who').textContent = user.email || user.name;
+  $('who').textContent = user.email || '';
+  $('who-name').textContent = user.name || (user.email || '').split('@')[0];
+  $('avatar').textContent = initialOf(user);
   connect();
   const token = sessionStorage.getItem('inkpick.join');
   sessionStorage.removeItem('inkpick.join');
@@ -447,6 +453,14 @@ function fillSelect(el, options, value) {
 
 const folderList = () => [...state.folders.entries()].sort((a, b) => (a[1].name || '').localeCompare(b[1].name || '', 'ko'));
 
+const NAV_ICONS = {
+  all: '<rect x="5" y="3.5" width="14" height="17" rx="2.5"/><path d="M9 8.5h6M9 12h6M9 15.5h3.5"/>',
+  fav: '<path d="M12 4l2.4 5 5.4.7-4 3.8 1 5.4L12 16.3 7.2 18.9l1-5.4-4-3.8 5.4-.7z"/>',
+  shared: '<circle cx="9" cy="9" r="3"/><path d="M3.5 19a5.5 5.5 0 0111 0"/><circle cx="17" cy="10" r="2.3"/><path d="M16 14.6a4.4 4.4 0 014.6 4.4"/>',
+  none: '<path d="M4 7.5a2 2 0 012-2h3.5l2 2H18a2 2 0 012 2V17a2 2 0 01-2 2H6a2 2 0 01-2-2z" stroke-dasharray="2.5 2.5"/>',
+  trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
+};
+
 /** 왼쪽 길잡이: 전체·즐겨찾기·공유·폴더·휴지통. 고른 것은 형광펜을 그은 것처럼 보인다. */
 function renderFilter() {
   const live = [...state.notes.entries()].filter(([, n]) => !n.trashedAt);
@@ -477,6 +491,8 @@ function renderFilter() {
         if (color) dot.style.background = css((color | 0xff000000) >>> 0);
         b.append(dot);
       }
+      const icon = NAV_ICONS[value.startsWith('folder:') ? '' : value];
+      if (icon) b.insertAdjacentHTML('beforeend', `<svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg>`); // 아이콘은 코드에 적어 둔 그림만 쓴다
       const name = document.createElement('span');
       name.className = 'name';
       name.textContent = label;
@@ -566,8 +582,21 @@ function renderList() {
     : state.filter === 'all' ? '아직 노트가 없습니다. 왼쪽 위의 "새 노트"로 시작하세요.'
     : '여기에는 아직 노트가 없습니다.';
   const ul = $('notes');
+  // 고친 날로 묶는다: 오늘, 어제, 지난 7일, 그 전. 찾는 중에는 묶지 않는다
+  const day0 = new Date().setHours(0, 0, 0, 0);
+  const bucketOf = (t) => (!t ? '이전' : t >= day0 ? '오늘' : t >= day0 - 864e5 ? '어제' : t >= day0 - 6 * 864e5 ? '지난 7일' : '이전');
+  let lastBucket = null;
   ul.replaceChildren(
-    ...list.map(([id, n]) => {
+    ...list.flatMap(([id, n]) => {
+      const out = [];
+      const when = q ? null : bucketOf(n.updatedAt);
+      if (when && when !== lastBucket && list.length > 3) {
+        const head = document.createElement('li');
+        head.className = 'when';
+        head.textContent = when;
+        out.push(head);
+      }
+      lastBucket = when;
       const li = document.createElement('li');
       const button = document.createElement('button');
       button.setAttribute('aria-current', String(id === state.current));
@@ -612,7 +641,8 @@ function renderList() {
         showNoteMenu(id, e.clientX, e.clientY);
       };
       li.append(button, more);
-      return li;
+      out.push(li);
+      return out;
     }),
   );
 }
@@ -635,6 +665,7 @@ function touchNote(id, change = {}) {
   state.notes.set(id, note);
   enqueue({ kind: 'note', id, data: note });
   renderList();
+  if (id === state.current) renderMeta();
 }
 
 // ------------------------------------------------------------------ 종이 그리기
@@ -669,6 +700,7 @@ function renderNote(resetScroll = false) {
   $('fav').setAttribute('aria-pressed', String(!!note.fav));
   fillSelect($('folder'), [['', '폴더 없음'], ...folderList().map(([fid, f]) => [fid, f.name || '(이름 없음)'])], note.subject || '');
   fillSelect($('paper-kind'), PAPER_KINDS, note.paper || 'lined');
+  renderMeta();
   $('note').dataset.doc = String(state.doc);
   $('toggle-doc').setAttribute('aria-pressed', String(state.doc));
   renderUndo();
@@ -676,6 +708,31 @@ function renderNote(resetScroll = false) {
   renderTyped();
   renderLines();
   if (resetScroll) $('paper-wrap').scrollTo(0, 0);
+}
+
+/** 제목 아래의 정보 줄: 폴더, 고친 때, 글과 그림의 양, 공유 상태. */
+function renderMeta() {
+  const id = state.current;
+  const note = state.notes.get(id);
+  if (!note) return;
+  const chip = (text, on = false) => {
+    const s = document.createElement('span');
+    s.textContent = text;
+    if (on) s.className = 'on';
+    return s;
+  };
+  const out = [];
+  const folder = state.folders.get(note.subject);
+  if (folder) out.push(chip(folder.name || '폴더'));
+  if (note.updatedAt) out.push(chip(`${new Date(note.updatedAt).toLocaleString('ko-KR', { month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' })} 수정`));
+  const lines = [...(state.lines.get(id)?.values() || [])].filter((l) => (l.t || '').trim()).length;
+  if (lines) out.push(chip(`글 ${lines}줄`));
+  const pics = state.images.get(id)?.size || 0;
+  if (pics) out.push(chip(`그림 ${pics}장`));
+  const mine = state.sharedByMe.get(id);
+  if (state.sharedWithMe.has(id)) out.push(chip('공유받은 노트', true));
+  else if (mine) out.push(chip(mine.members ? `${mine.members}명과 공유 중` : '링크 공유 중', true));
+  $('meta').replaceChildren(...out);
 }
 
 function drawPaper() {
@@ -984,6 +1041,7 @@ async function addImageFile(file, at) {
   const id = newId();
   // 넣자마자 옮기고 크기를 바꿀 수 있게 고르기 도구로 바꾸고 그 그림을 골라 둔다
   setTool('select');
+  clearSel();
   state.sel.images.add(id);
   putImages(noteId, [[id, null, data]]);
 }
@@ -1591,7 +1649,33 @@ function renderLines() {
   if (!id) return;
   const lines = sortedLines(id);
   const rowH = rowHeightOf(id);
-  $('doc-empty').hidden = lines.length > 0;
+  // 앱에서 "AI로 정리"한 노트면 한 줄 요약과 정리본이 같이 온다. 웹은 AI를 돌리지 않고 그 결과를 보여 준다
+  const note = state.notes.get(id) || {};
+  const summary = (note.summary || '').trim();
+  const tidy = (note.doc || '').trim();
+  $('doc-summary').hidden = !summary;
+  if (summary) {
+    const label = document.createElement('b');
+    label.textContent = 'AI 한 줄 요약';
+    $('doc-summary').replaceChildren(label, summary);
+  }
+  $('doc-tabs').hidden = !tidy;
+  if (!tidy) state.docTab = 'text';
+  const ai = state.docTab === 'ai';
+  for (const b of $('doc-tabs').children) b.setAttribute('aria-pressed', String((b.dataset.doc === 'ai') === ai));
+  $('doc-body').hidden = ai;
+  $('doc-ai').hidden = !ai;
+  if (ai) {
+    $('doc-ai').replaceChildren(
+      ...tidy.split('\n').map((line) => {
+        const div = document.createElement('div');
+        if (line.trim()) mdRender(div, line, null, false);
+        else div.className = 'gapline';
+        return div;
+      }),
+    );
+  }
+  $('doc-empty').hidden = lines.length > 0 || ai;
   $('doc-body').replaceChildren(
     ...lines.map(([row, l]) => {
       const div = document.createElement('div');
@@ -2065,6 +2149,16 @@ $('doc-save').onclick = () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
 $('open-help').onclick = () => $('help').showModal();
+for (const b of $('doc-tabs').children) b.onclick = () => ((state.docTab = b.dataset.doc), renderLines());
+// 설명서의 탭: 웹, 앱, 단축키
+for (const b of $('guide-tabs').children) {
+  b.onclick = () => {
+    for (const o of $('guide-tabs').children) o.setAttribute('aria-pressed', String(o === b));
+    for (const panel of $('help').querySelectorAll('.guide')) panel.hidden = panel.dataset.guide !== b.dataset.guide;
+    $('help').querySelector('.dlg-body').scrollTop = 0;
+  };
+}
+$('settings-guide').onclick = () => ($('settings').close(), $('help').showModal());
 $('undo').onclick = () => stepHistory(true);
 $('redo').onclick = () => stepHistory(false);
 window.addEventListener('keydown', (e) => {
@@ -2082,6 +2176,25 @@ window.addEventListener('keydown', (e) => {
   if (state.tool === 'select' && (state.sel.lines.size || state.sel.strokes.size || state.sel.images.size)) {
     if (e.key === 'Delete' || e.key === 'Backspace') return void (e.preventDefault(), moveSelection(0, 0, true), renderSel());
     if (e.key === 'Escape') return void (clearSel(), renderSel());
+    // 화살표로 조금씩 옮긴다(Shift와 함께면 크게). 글 줄이 섞여 있으면 위아래는 한 줄씩
+    const dir = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (dir) {
+      const rowH = rowHeightOf(state.current);
+      const step = e.shiftKey ? 40 : 8;
+      const dy = dir[1] * (state.sel.lines.size ? rowH : step);
+      const b = selBounds();
+      e.preventDefault();
+      return void (moveSelection(Math.max(dir[0] * step, -(b?.x0 ?? 0)), Math.max(dy, -(b?.y0 ?? 0))), renderSel());
+    }
+    // 그림 하나를 골랐으면 + − 로 키우고 줄인다
+    const sole = soleImage();
+    if (sole && ['+', '=', '-', '_'].includes(e.key)) {
+      const [iid, im] = sole;
+      const k = e.key === '-' || e.key === '_' ? 1 / 1.1 : 1.1;
+      const w = Math.min(4000, Math.max(40, im.w * k));
+      e.preventDefault();
+      return void putImages(state.current, [[iid, im, { ...im, w: round1(w), h: round1((w * im.h) / im.w) }]]);
+    }
   }
   const tool = { KeyP: 'pen', KeyH: 'highlighter', KeyE: 'eraser', KeyT: 'text', KeyV: 'select' }[e.code];
   if (tool && state.current && canEdit(state.current)) setTool(tool);
@@ -2101,26 +2214,35 @@ function applyTheme(theme) {
 applyTheme(localStorage.getItem('inkpick.theme'));
 
 $('open-settings').onclick = async () => {
-  $('account-email').textContent = state.user?.email || state.user?.name || '';
-  $('theme').value = localStorage.getItem('inkpick.theme') || 'auto';
+  $('account-email').textContent = state.user?.email || '';
+  $('account-name').textContent = state.user?.name || (state.user?.email || '').split('@')[0];
+  $('settings-avatar').textContent = initialOf(state.user);
+  showTheme();
   $('settings').showModal();
   try {
     const me = await api('GET', '/api/me');
     const mb = (n) => (n / 1048576).toFixed(n < 10485760 ? 2 : 0);
     const { used, quota } = me.usage;
-    $('usage-text').textContent = quota ? `저장 공간 ${mb(used)}MB / ${mb(quota)}MB 사용` : `저장 공간 ${mb(used)}MB 사용`;
+    $('usage-text').textContent = quota ? `${mb(quota)}MB 가운데 ${mb(used)}MB 사용` : `${mb(used)}MB 사용`;
     $('usage-bar').hidden = !quota;
     $('usage-bar').value = quota ? Math.min(100, (used / quota) * 100) : 0;
   } catch {
     $('usage-text').textContent = '사용량을 불러오지 못했습니다.';
   }
-  api('GET', '/api/health').then((h) => ($('server-version').textContent = h.version ? `서버 버전 ${String(h.version).slice(0, 7)}` : '')).catch(() => {});
+  api('GET', '/api/health').then((h) => ($('server-version').textContent = h.version ? String(h.version).slice(0, 7) : '')).catch(() => {});
 };
-$('theme').onchange = (e) => {
-  if (e.target.value === 'auto') localStorage.removeItem('inkpick.theme');
-  else localStorage.setItem('inkpick.theme', e.target.value);
-  applyTheme(e.target.value);
-};
+function showTheme() {
+  const now = localStorage.getItem('inkpick.theme') || 'auto';
+  for (const b of $('theme').children) b.setAttribute('aria-pressed', String(b.dataset.theme === now));
+}
+for (const b of $('theme').children) {
+  b.onclick = () => {
+    if (b.dataset.theme === 'auto') localStorage.removeItem('inkpick.theme');
+    else localStorage.setItem('inkpick.theme', b.dataset.theme);
+    applyTheme(b.dataset.theme);
+    showTheme();
+  };
+}
 $('logout').onclick = logout;
 $('logout-all').onclick = async () => {
   if (!confirm('앱과 다른 브라우저를 포함해 모든 기기에서 로그아웃할까요? 노트는 지워지지 않습니다.')) return;

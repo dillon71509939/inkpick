@@ -76,6 +76,7 @@ const MIME = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
   '.webmanifest': 'application/manifest+json',
+  '.woff2': 'font/woff2',
 };
 
 class HttpError extends Error {
@@ -590,7 +591,8 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
         ...(isPage ? { 'content-security-policy': csp(randomBytes(16).toString('base64')) } : {}),
         'content-type': MIME[path.extname(file)] ?? 'application/octet-stream',
         // 페이지는 매번 새로 받고, 지문이 붙은 파일(?v=…)은 내용이 바뀌면 주소가 바뀌니 오래 보관해도 된다
-        'cache-control': isPage ? 'no-store' : url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'no-cache',
+        // 글꼴 파일은 이름이 바뀌지 않는 한 내용도 같으므로 한 달 보관한다
+        'cache-control': isPage ? 'no-store' : url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : path.extname(file) === '.woff2' ? 'public, max-age=2592000' : 'no-cache',
       });
       res.end(req.method === 'HEAD' ? undefined : body);
     } catch {
