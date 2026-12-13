@@ -126,11 +126,13 @@ jobs:
           # APK는 압축 파일이라 겉에서만 보면 안에 든 글이 안 보인다. 풀어서 파일마다 검사한다
           Copy-Item $apk apk-check.zip
           Expand-Archive apk-check.zip -DestinationPath apk-check -Force
-          $pattern = 'AIza[0-9A-Za-z_\-]{30,}|sk-ant-[0-9A-Za-z_\-]{20,}|GOCSPX-[0-9A-Za-z_\-]{10,}'
+          # 실제 키의 모양만 찾는다. 앱 안에는 글자들이 띄어쓰기 없이 이어 붙어 저장되므로,
+          # 코드에 있는 "sk-ant-" 같은 짧은 글 뒤에 다른 글이 붙어 키처럼 보일 수 있다. 그래서 키의 전체 모양으로 좁히고 대소문자를 가린다
+          $pattern = 'AIza[0-9A-Za-z_\-]{35}|sk-ant-api[0-9]{2}-[0-9A-Za-z_\-]{40,}|GOCSPX-[0-9A-Za-z_\-]{20,}'
           $files = @(Get-Item $apk) + @(Get-ChildItem apk-check -Recurse -File)
           foreach ($f in $files) {
             $text = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($f.FullName))
-            if ($text -match $pattern) { Write-Error "APK 안($($f.Name))에 키로 보이는 글이 있습니다. 올리지 않습니다."; exit 1 }
+            if ($text -cmatch $pattern) { Write-Error "APK 안($($f.Name))에 키로 보이는 글이 있습니다. 올리지 않습니다."; exit 1 }
           }
           Remove-Item apk-check, apk-check.zip -Recurse -Force
           Write-Host ("{0}: {1:N0} MB, 키 없음" -f $apk, ((Get-Item $apk).Length / 1MB))
