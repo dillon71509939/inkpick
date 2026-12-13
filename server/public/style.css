@@ -444,3 +444,12 @@ kbd + kbd { margin-left: 3px; }
 .sheetdlg progress::-webkit-progress-bar { background: transparent; }
 .sheetdlg progress::-webkit-progress-value { background: var(--primary); border-radius: 4px; }
 .sheetdlg progress::-moz-progress-bar { background: var(--primary); border-radius: 4px; }
+
+/* ---- 종이 확대·축소: 종이와 그 위의 것(글 상자, 고른 틀, 커서)을 한 덩어리로 늘리고 줄인다 ---- */
+#zoom-box { position: relative; overflow: hidden; }
+#zoom-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+#zoomer { position: absolute; right: 18px; top: 12px; z-index: 10; display: flex; align-items: center; background: var(--card); border-radius: 999px; box-shadow: var(--sheet); padding: 3px; }
+#zoomer button { border: 0; background: none; min-width: 32px; height: 30px; border-radius: 999px; font-size: 16px; color: var(--text); padding: 0 8px; }
+#zoomer button:hover { background: var(--selected); }
+#zoom-reset { font-size: 12.5px !important; font-weight: 600; font-variant-numeric: tabular-nums; min-width: 52px !important; }
+@media (max-width: 720px) { #zoomer { right: 10px; top: 8px; } }

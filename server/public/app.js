@@ -40,6 +40,7 @@ const state = {
   drawing: null, // 긋고 있는 획
   query: '',
   images: new Map(), // 노트 id → (그림 id → { x, y, w, h, src })
+  zoom: 1, // 종이를 보는 배율(0.25~4). 좌표는 늘 종이 기준이라 필기와 동기화에는 영향이 없다
   docTab: 'text', // 문서 칸에서 보는 것: 글(text) 또는 앱이 만든 AI 정리본(ai)
   sel: { lines: new Set(), strokes: new Set(), images: new Set() }, // 선택 도구로 고른 글 줄(줄 번호), 획(id), 그림(id)
   drag: null, // 끌고 있는 것: { kind: 'move' | 'marquee', … }
@@ -748,9 +749,19 @@ function drawPaper() {
   for (const s of strokes) for (const p of s.p) (maxX = Math.max(maxX, p[0])), (maxY = Math.max(maxY, p[1]));
   for (const l of state.lines.get(id)?.values() || []) if (l.y != null) maxY = Math.max(maxY, l.y);
   for (const im of state.images.get(id)?.values() || []) (maxX = Math.max(maxX, im.x + im.w)), (maxY = Math.max(maxY, im.y + im.h));
-  const width = Math.max(wrap.clientWidth, Math.ceil(maxX + 80));
-  const height = Math.max(wrap.clientHeight, Math.ceil(maxY / rowH + 6) * rowH);
-  const ratio = window.devicePixelRatio || 1;
+  // 줄여 보면 그만큼 종이가 넓게 펼쳐진다(보이는 곳은 늘 종이로 찬다)
+  const z = state.zoom;
+  const width = Math.max(Math.ceil(wrap.clientWidth / z), Math.ceil(maxX + 80));
+  const height = Math.max(Math.ceil(wrap.clientHeight / z), Math.ceil(maxY / rowH + 6) * rowH);
+  // 확대해도 선이 흐려지지 않게 그만큼 촘촘히 그린다. 너무 큰 그림판은 브라우저가 못 만들므로 한도를 둔다
+  let ratio = (window.devicePixelRatio || 1) * Math.max(1, z);
+  ratio = Math.min(ratio, 8000 / Math.max(width, height), Math.sqrt(48e6 / (width * height)));
+  const stage = $('zoom-stage');
+  stage.style.width = width + 'px';
+  stage.style.height = height + 'px';
+  stage.style.transform = z === 1 ? '' : `scale(${z})`;
+  $('zoom-box').style.width = Math.floor(width * z) + 'px';
+  $('zoom-box').style.height = Math.floor(height * z) + 'px';
   if (paper.width !== Math.round(width * ratio) || paper.height !== Math.round(height * ratio)) {
     paper.width = Math.round(width * ratio);
     paper.height = Math.round(height * ratio);
@@ -845,8 +856,9 @@ function drawStroke(s) {
 
 // ------------------------------------------------------------------ 펜, 형광펜, 지우개
 function pointOf(e) {
-  const box = paper.getBoundingClientRect();
-  return [Math.round((e.clientX - box.left) * 10) / 10, Math.round((e.clientY - box.top) * 10) / 10];
+  const box = paper.getBoundingClientRect(); // 화면에 보이는 크기(확대·축소가 들어가 있다)
+  const z = state.zoom;
+  return [Math.round(((e.clientX - box.left) / z) * 10) / 10, Math.round(((e.clientY - box.top) / z) * 10) / 10];
 }
 
 paper.addEventListener('pointerdown', (e) => {
@@ -1030,10 +1042,10 @@ async function addImageFile(file, at) {
   }
   if (src.length > MAX_IMAGE_CHARS || noteId !== state.current) return void setSync('error', '그림이 너무 큽니다');
   const wrap = $('paper-wrap');
-  const w = Math.min(bitmap.width, Math.max(160, wrap.clientWidth * 0.6), 720);
+  const w = Math.min(bitmap.width, Math.max(160, (wrap.clientWidth / state.zoom) * 0.6), 720);
   const data = {
-    x: round1(at ? at[0] : wrap.scrollLeft + 40),
-    y: round1(at ? at[1] : wrap.scrollTop + 40),
+    x: round1(at ? at[0] : wrap.scrollLeft / state.zoom + 40),
+    y: round1(at ? at[1] : wrap.scrollTop / state.zoom + 40),
     w: round1(w),
     h: round1((w * bitmap.height) / bitmap.width),
     src,
@@ -1063,7 +1075,7 @@ $('paper-wrap').addEventListener('drop', (e) => {
   if (!files.length) return;
   e.preventDefault();
   const box = paper.getBoundingClientRect();
-  files.forEach((f, i) => addImageFile(f, [e.clientX - box.left + i * 24, e.clientY - box.top + i * 24]));
+  files.forEach((f, i) => addImageFile(f, [(e.clientX - box.left) / state.zoom + i * 24, (e.clientY - box.top) / state.zoom + i * 24]));
 });
 $('add-image').onclick = () => $('image-file').click();
 $('image-file').onchange = (e) => {
@@ -1159,7 +1171,7 @@ function renderSel() {
   if (!frame) {
     frame = document.createElement('div');
     frame.id = 'sel-frame';
-    $('paper-wrap').append(frame);
+    $('zoom-stage').append(frame);
   }
   const d = state.drag;
   const b = d?.kind === 'marquee' ? { x0: Math.min(d.x0, d.x1), y0: Math.min(d.y0, d.y1), x1: Math.max(d.x0, d.x1), y1: Math.max(d.y0, d.y1) } : selBounds();
@@ -1369,8 +1381,8 @@ function typedBox(row, x, y, text, rowH) {
     const plain = box.className === 'box' && !box.childElementCount;
     let moved = false;
     const move = (ev) => {
-      const dx = ev.clientX - x0, dy = ev.clientY - y0;
-      if (!moved && Math.hypot(dx, dy) < 6) return;
+      const dx = (ev.clientX - x0) / state.zoom, dy = (ev.clientY - y0) / state.zoom;
+      if (!moved && Math.hypot(dx, dy) * state.zoom < 6) return;
       if (!moved) {
         moved = true;
         document.activeElement?.blur?.();
@@ -1683,7 +1695,7 @@ function renderLines() {
       mdRender(div, l.t, canEdit(id) ? (next) => setLineText(id, row, next) : null, !/^#{1,3}\s/.test(l.t.trim()));
       div.onclick = () => {
         const y = l.y ?? row * rowH;
-        $('paper-wrap').scrollTo({ top: Math.max(0, y - rowH * 2), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+        $('paper-wrap').scrollTo({ top: Math.max(0, (y - rowH * 2) * state.zoom), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
         const box = $('typed').querySelector(`.box[data-row="${row}"]`);
         if (box) (box.classList.add('flash'), setTimeout(() => box.classList.remove('flash'), 900));
       };
@@ -2166,6 +2178,11 @@ window.addEventListener('keydown', (e) => {
   if (e.target.closest?.('input, select, [contenteditable], dialog') || e.isComposing || $('app').hidden) return;
   const key = e.key.toLowerCase();
   if (e.ctrlKey || e.metaKey) {
+    // 종이만 키우고 줄인다(브라우저가 화면 전체를 키우는 것을 대신한다)
+    if (state.current && ['=', '+', '-', '_', '0'].includes(e.key)) {
+      e.preventDefault();
+      return void (e.key === '0' ? setZoom(1) : setZoom(state.zoom * (e.key === '-' || e.key === '_' ? 1 / 1.25 : 1.25)));
+    }
     if (key !== 'z') return;
     e.preventDefault();
     return void stepHistory(!e.shiftKey);
@@ -2268,6 +2285,76 @@ $('delete-account').onclick = async () => {
   }
 };
 window.addEventListener('resize', drawPaper);
+
+// ------------------------------------------------------------------ 종이 확대·축소
+const ZOOM_MIN = 0.25, ZOOM_MAX = 4;
+/** 배율을 바꾼다. [at]은 화면 좌표로, 그 자리에 있던 종이의 점이 바꾼 뒤에도 그 자리에 있게 스크롤을 맞춘다(없으면 보이는 곳의 가운데). */
+function setZoom(next, at) {
+  const wrap = $('paper-wrap');
+  let z = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, next));
+  if (Math.abs(z - 1) < 0.04) z = 1; // 거의 원래 크기면 딱 맞춘다
+  const old = state.zoom;
+  if (z === old) return;
+  const box = wrap.getBoundingClientRect();
+  const fx = at ? at[0] - box.left : wrap.clientWidth / 2;
+  const fy = at ? at[1] - box.top : wrap.clientHeight / 2;
+  const px = (wrap.scrollLeft + fx) / old, py = (wrap.scrollTop + fy) / old; // 그 자리의 종이 좌표
+  state.zoom = z;
+  drawPaper();
+  wrap.scrollLeft = px * z - fx;
+  wrap.scrollTop = py * z - fy;
+  $('zoom-reset').textContent = Math.round(z * 100) + '%';
+}
+// Ctrl+휠, 그리고 트랙패드에서 두 손가락을 벌리고 오므리는 동작(브라우저가 Ctrl+휠로 알려 준다)
+$('paper-wrap').addEventListener(
+  'wheel',
+  (e) => {
+    if (!e.ctrlKey && !e.metaKey) return; // 그냥 휠은 평소처럼 스크롤
+    e.preventDefault();
+    setZoom(state.zoom * Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.01)), [e.clientX, e.clientY]);
+  },
+  { passive: false },
+);
+$('zoom-in').onclick = () => setZoom(state.zoom * 1.25);
+$('zoom-out').onclick = () => setZoom(state.zoom / 1.25);
+$('zoom-reset').onclick = () => setZoom(1);
+// 터치 화면: 두 손가락으로 벌리고 오므린다
+{
+  const touches = new Map();
+  let last = null;
+  const read = () => {
+    const [a, b] = [...touches.values()];
+    return { d: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
+  };
+  const wrap = $('paper-wrap');
+  wrap.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch') return;
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (touches.size >= 2) {
+      e.stopPropagation(); // 둘째 손가락은 선을 긋지 않는다
+      last = touches.size === 2 ? read() : null;
+      state.drag = null;
+      if (state.drawing) (state.drawing = null), drawPaper(); // 첫 손가락이 긋던 선은 버린다
+    }
+  }, true);
+  wrap.addEventListener('pointermove', (e) => {
+    if (!touches.has(e.pointerId)) return;
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (touches.size !== 2 || !last) return;
+    e.stopPropagation();
+    const now = read();
+    wrap.scrollLeft -= now.cx - last.cx;
+    wrap.scrollTop -= now.cy - last.cy;
+    if (last.d > 0) setZoom(state.zoom * (now.d / last.d), [now.cx, now.cy]);
+    last = now;
+  }, true);
+  const end = (e) => {
+    touches.delete(e.pointerId);
+    if (touches.size < 2) last = null;
+  };
+  wrap.addEventListener('pointerup', end, true);
+  wrap.addEventListener('pointercancel', end, true);
+}
 window.addEventListener('online', () => (push(), pull()));
 window.addEventListener('beforeunload', (e) => {
   if (state.queue.length) e.preventDefault(); // 아직 못 보낸 것이 있으면 나가기 전에 묻는다

@@ -119,7 +119,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   int _recognizing = 0;
   double _canvasWidth = 360; // 종이의 너비(필기 좌표 기준). 화면보다 넓을 수 있다
   double _viewScale = 1; // 종이가 화면에 그려지는 비율(화면 맞춤 × 확대)
-  double _zoom = 1; // 두 손가락으로 확대한 배율(1 = 화면 너비에 맞춤, 최대 4)
+  double _zoom = 1; // 두 손가락으로 바꾼 배율(1 = 화면 너비에 맞춤, 0.25~4). 1보다 작으면 종이가 그만큼 넓게 펼쳐진다
+  double? _baseWidth; // 배율 1일 때 화면 너비에 맞추는 종이 너비. 노트를 열 때와 "원래 크기"를 누를 때만 다시 잰다(쓰는 도중에 화면이 줄어들지 않게)
   double? _pendingV; // 확대한 뒤 다음 그리기에서 옮길 스크롤 자리
   double? _pendingH;
 
@@ -838,8 +839,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     if (box is! RenderBox || !_scroll.hasClients || !_hScroll.hasClients) return;
     final f = box.globalToLocal(focal);
     final old = _zoom;
-    var z = (old * factor).clamp(1.0, 4.0);
-    if (z < 1.03) z = 1.0; // 거의 원래 크기면 딱 맞춘다
+    var z = (old * factor).clamp(0.25, 4.0);
+    if ((z - 1.0).abs() < 0.03) z = 1.0; // 거의 원래 크기면 딱 맞춘다
     final ratio = z / old;
     final v = ((_pendingV ?? _scroll.offset) + f.dy) * ratio - f.dy - pan.dy;
     final h = ((_pendingH ?? _hScroll.offset) + f.dx) * ratio - f.dx - pan.dx;
@@ -873,7 +874,10 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   }
 
   void _resetZoom() {
-    setState(() => _zoom = 1);
+    setState(() {
+      _zoom = 1;
+      _baseWidth = null; // 지금 쓴 것이 다 들어가는 너비로 다시 맞춘다
+    });
     if (_hScroll.hasClients) _hScroll.jumpTo(0);
   }
 
@@ -1972,7 +1976,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
 
   Widget _buildCanvasArea() {
     final chip = _chip;
-    final rowCount = _rowCount;
+    final contentRows = _rowCount;
     return Row(
       children: [
         Expanded(
@@ -1980,9 +1984,16 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
             builder: (BuildContext ctx, BoxConstraints c) {
               // 종이가 화면보다 넓으면(넓은 화면에서 쓴 노트) 화면 너비에 맞게 줄여서 보여 준다.
               // 줄여도 펜의 좌표는 Flutter가 종이 기준으로 바꿔 주므로, 필기와 지우개는 그대로 동작한다.
-              final pageWidth = _pageWidthFor(c.maxWidth);
+              // 두 손가락으로 줄이면(배율 1 미만) 종이가 그만큼 넓고 길게 펼쳐져서, 보이는 곳은 늘 쓸 수 있는 종이다.
+              final need = _pageWidthFor(c.maxWidth);
+              final base = _baseWidth ??= need;
+              final scale = c.maxWidth * _zoom / base;
+              var pageWidth = need > base ? need : base;
+              if (c.maxWidth / scale > pageWidth) pageWidth = c.maxWidth / scale;
+              final viewRows = c.maxHeight.isFinite ? (c.maxHeight / (_note.rowHeight * scale)).ceil() + 2 : 0;
+              final rowCount = viewRows > contentRows ? viewRows : contentRows;
               _canvasWidth = pageWidth;
-              _viewScale = c.maxWidth * _zoom / pageWidth;
+              _viewScale = scale;
               return Stack(
                 key: _viewportKey,
                 children: [
@@ -1997,7 +2008,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                         scrollDirection: Axis.horizontal,
                         physics: NeverScrollableScrollPhysics(),
                         child: SizedBox(
-                          width: c.maxWidth * _zoom,
+                          width: pageWidth * scale,
                           height: rowCount * _note.rowHeight * _viewScale,
                           child: FittedBox(
                             fit: BoxFit.fitWidth,
@@ -2060,7 +2071,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                       ),
                     ),
                   ),
-                  if (_zoom > 1)
+                  if (_zoom != 1)
                     Positioned(
                       top: 8,
                       right: 8,
