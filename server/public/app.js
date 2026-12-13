@@ -39,6 +39,7 @@ const state = {
   penWidth: Number(localStorage.getItem('inkpick.penWidth')) || 3,
   drawing: null, // 긋고 있는 획
   query: '',
+  doc: (() => { try { return (localStorage.getItem('inkpick.doc') ?? (innerWidth > 1080 ? '1' : '0')) === '1'; } catch { return false; } })(), // 문서를 옆에 펼쳤는가
   filter: 'all', // all | fav | trash | folder:<id>
   undo: [], // 되돌릴 수 있는 일들: { noteId, added: [[id, data]], removed: [[id, data]] }
   redo: [],
@@ -430,18 +431,49 @@ function fillSelect(el, options, value) {
 
 const folderList = () => [...state.folders.entries()].sort((a, b) => (a[1].name || '').localeCompare(b[1].name || '', 'ko'));
 
+/** 왼쪽 길잡이: 전체·즐겨찾기·공유·폴더·휴지통. 고른 것은 형광펜을 그은 것처럼 보인다. */
 function renderFilter() {
-  const count = (test) => [...state.notes.values()].filter((n) => !n.trashedAt && test(n)).length;
-  const options = [
-    ['all', `전체 (${count(() => true)})`],
-    ['fav', `★ 즐겨찾기 (${count((n) => n.fav)})`],
-    ['shared', `공유 노트 (${[...state.notes.entries()].filter(([id, n]) => !n.trashedAt && (state.sharedWithMe.has(id) || state.sharedByMe.has(id))).length})`],
-    ...folderList().map(([id, f]) => [`folder:${id}`, `${f.name || '(이름 없음)'} (${count((n) => n.subject === id)})`]),
-    ['none', `폴더 없음 (${count((n) => !n.subject || !state.folders.has(n.subject))})`],
-    ['trash', `휴지통 (${[...state.notes.values()].filter((n) => n.trashedAt).length})`],
+  const live = [...state.notes.entries()].filter(([, n]) => !n.trashedAt);
+  const count = (test) => live.filter(([id, n]) => test(n, id)).length;
+  const shared = (n, id) => state.sharedWithMe.has(id) || state.sharedByMe.has(id);
+  const items = [
+    ['all', '모든 노트', count(() => true)],
+    ['fav', '즐겨찾기', count((n) => n.fav)],
+    ['shared', '공유 노트', count(shared)],
+    null,
+    ...folderList().map(([id, f]) => [`folder:${id}`, f.name || '(이름 없음)', count((n) => n.subject === id), f.color]),
+    ['none', '폴더 없음', count((n) => !n.subject || !state.folders.has(n.subject))],
+    null,
+    ['trash', '휴지통', [...state.notes.entries()].filter(([id, n]) => n.trashedAt && !state.sharedWithMe.has(id)).length],
   ];
-  if (!options.some(([v]) => v === state.filter)) state.filter = 'all'; // 보던 폴더가 지워졌다
-  fillSelect($('filter'), options, state.filter);
+  if (!items.some((it) => it && it[0] === state.filter)) state.filter = 'all'; // 보던 폴더가 지워졌다
+  $('filters').replaceChildren(
+    ...items.map((it) => {
+      const li = document.createElement('li');
+      if (!it) return (li.className = 'sep'), li;
+      const [value, label, n, color] = it;
+      const b = document.createElement('button');
+      b.dataset.filter = value;
+      b.setAttribute('aria-current', String(value === state.filter));
+      if (value.startsWith('folder:')) {
+        const dot = document.createElement('span');
+        dot.className = 'dot';
+        if (color) dot.style.background = css((color | 0xff000000) >>> 0);
+        b.append(dot);
+      }
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = label;
+      const c = document.createElement('span');
+      c.className = 'count';
+      c.textContent = n || '';
+      b.append(name, c);
+      b.onclick = () => ((state.filter = value), renderList());
+      li.append(b);
+      return li;
+    }),
+  );
+  $('list-title').replaceChildren(items.find((it) => it && it[0] === state.filter)[1]);
 }
 
 function noteText(id) {
@@ -450,12 +482,70 @@ function noteText(id) {
   return [...lines.entries()].sort((a, b) => a[0] - b[0]).map(([, l]) => (l.t || '').trim()).filter(Boolean).join(' ');
 }
 
+/** [text]에서 [q]가 나온 곳을 형광펜으로 칠해 [el]에 넣는다. 글은 항상 글자로만 넣는다(HTML로 해석하지 않는다). */
+function putMarked(el, text, q) {
+  const at = q ? text.toLowerCase().indexOf(q) : -1;
+  if (at < 0) return void el.append(text);
+  const start = Math.max(0, at - 14);
+  const mark = document.createElement('mark');
+  mark.textContent = text.slice(at, at + q.length);
+  el.append((start ? '…' : '') + text.slice(start, at), mark, text.slice(at + q.length));
+}
+
+/** 목록에 넣을 작은 종이 그림. 필기와 글 줄의 모양만 보인다. 내용이 그대로면 다시 그리지 않는다. */
+const thumbs = new Map();
+function thumbOf(id, note) {
+  const strokes = state.strokes.get(id);
+  const lines = state.lines.get(id);
+  const key = [strokes?.size || 0, [...(strokes?.keys() || [])].pop() || '', lines?.size || 0, note.rowHeight || 64].join(':');
+  const had = thumbs.get(id);
+  if (had?.key === key) return had.canvas;
+  const W = 46, H = 60, ratio = 2;
+  const canvas = had?.canvas || document.createElement('canvas');
+  canvas.className = 'thumb';
+  canvas.width = W * ratio;
+  canvas.height = H * ratio;
+  canvas.setAttribute('aria-hidden', 'true');
+  const c = canvas.getContext('2d');
+  const scale = (W / 620) * ratio; // 종이의 왼쪽 위 620px쯤을 담는다
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, canvas.width, canvas.height);
+  c.setTransform(scale, 0, 0, scale, 0, 0);
+  c.lineCap = c.lineJoin = 'round';
+  for (const st of strokes?.values() || []) {
+    if (!st.p?.length) continue;
+    c.strokeStyle = css(st.c);
+    c.lineWidth = Math.max(st.w, 1.2 / scale);
+    c.beginPath();
+    c.moveTo(st.p[0][0], st.p[0][1]);
+    for (let i = 1; i < st.p.length; i += 2) c.lineTo(st.p[i][0], st.p[i][1]);
+    c.stroke();
+  }
+  // 키보드로 쓴 줄은 글자 대신 막대로
+  c.fillStyle = '#9aa5b8';
+  for (const l of lines?.values() || []) {
+    if (l.x == null || l.y == null || !(l.t || '').trim()) continue;
+    c.fillRect(l.x, l.y + 8, Math.min(520, 60 + l.t.length * 14), 14);
+  }
+  thumbs.set(id, { key, canvas });
+  return canvas;
+}
+
 function renderList() {
   renderFilter();
   const q = state.query.trim().toLowerCase();
   const list = shownNotes()
     .filter(([id, n]) => !q || (n.title || '').toLowerCase().includes(q) || noteText(id).toLowerCase().includes(q))
     .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  const small = document.createElement('small');
+  small.textContent = q ? `"${state.query.trim()}" ${list.length}개` : `${list.length}개`;
+  $('list-title').append(small);
+  $('list-empty').hidden = list.length > 0;
+  $('list-empty').textContent = q
+    ? '찾는 글이 든 노트가 없습니다. 제목과 문서의 글에서 찾습니다.'
+    : state.filter === 'trash' ? '휴지통이 비어 있습니다.'
+    : state.filter === 'all' ? '아직 노트가 없습니다. 왼쪽 위의 "새 노트"로 시작하세요.'
+    : '여기에는 아직 노트가 없습니다.';
   const ul = $('notes');
   ul.replaceChildren(
     ...list.map(([id, n]) => {
@@ -471,18 +561,21 @@ function renderList() {
         star.setAttribute('aria-label', '즐겨찾기');
         t.append(star);
       }
-      t.append(n.title || '(제목 없음)');
+      putMarked(t, n.title || '제목 없는 노트', q);
+      const s = document.createElement('span');
+      s.className = 's';
+      const body = (n.summary || noteText(id)).replace(/(^|\s)(#{1,3}|[-*>]|\[[ xX]\])(?=\s)/g, '$1').replace(/\*\*|`/g, '').trim();
+      putMarked(s, body || (state.strokes.get(id)?.size ? '손으로 쓴 필기' : '빈 노트'), q);
+      const m = document.createElement('span');
+      m.className = 'm';
+      m.append(n.updatedAt ? new Date(n.updatedAt).toLocaleDateString('ko-KR', { month: 'long', day: 'numeric' }) : '');
       if (state.sharedWithMe.has(id) || state.sharedByMe.has(id)) {
         const badge = document.createElement('span');
         badge.className = 'badge';
         badge.textContent = state.sharedWithMe.has(id) ? '공유받음' : '공유 중';
-        t.append(badge);
+        m.append(badge);
       }
-      const s = document.createElement('span');
-      s.className = 's';
-      const date = n.updatedAt ? new Date(n.updatedAt).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric' }) : '';
-      s.textContent = [date, n.summary || noteText(id)].filter(Boolean).join(' · ');
-      button.append(t, s);
+      button.append(thumbOf(id, n), t, s, m);
       button.onclick = () => openNote(id);
       li.append(button);
       return li;
@@ -520,6 +613,7 @@ function renderNote(resetScroll = false) {
   const note = id ? state.notes.get(id) : null;
   $('empty').hidden = !!note;
   $('note').hidden = !note;
+  for (const d of [$('more'), $('new-menu')]) d.open = false;
   if (!note) return;
   if (document.activeElement !== $('title')) $('title').value = note.title || '';
   // 휴지통의 노트는 보기만 하고, 되살린 뒤에 고친다
@@ -538,7 +632,9 @@ function renderNote(resetScroll = false) {
   $('fav').textContent = note.fav ? '★' : '☆';
   $('fav').setAttribute('aria-pressed', String(!!note.fav));
   fillSelect($('folder'), [['', '폴더 없음'], ...folderList().map(([fid, f]) => [fid, f.name || '(이름 없음)'])], note.subject || '');
-  fillSelect($('paper-kind'), PAPER_KINDS.map(([v, label]) => [v, `종이: ${label}`]), note.paper || 'lined');
+  fillSelect($('paper-kind'), PAPER_KINDS, note.paper || 'lined');
+  $('note').dataset.doc = String(state.doc);
+  $('toggle-doc').setAttribute('aria-pressed', String(state.doc));
   renderUndo();
   drawPaper();
   renderTyped();
@@ -765,15 +861,25 @@ function typedBox(row, x, y, text, rowH) {
   box.style.left = x + 'px';
   box.style.top = y + 'px';
   box.style.fontSize = Math.round(rowH * 0.4) + 'px';
-  box.style.height = Math.round(rowH * 0.5) + 'px';
-  box.textContent = text;
+  box.style.minHeight = Math.round(rowH * 0.5) + 'px';
+  // 고치지 않을 때는 서식을 입혀 보여 주고(# 제목, [ ] 할 일 …), 고칠 때는 쓴 그대로 보여 준다
+  box.dataset.raw = text;
+  if (text) mdRender(box, text, (next) => setLineText(state.current, row, next));
   box.setAttribute('aria-label', '키보드로 쓴 줄');
   let timer = null;
   box.addEventListener('keydown', (e) => {
     if (e.isComposing) return; // 한글을 조합하는 중의 엔터는 글자 확정이다
-    if (e.key === 'Enter' || e.key === 'Escape') {
+    if (e.key === 'Escape') {
       e.preventDefault();
       box.blur();
+    } else if (e.key === 'Enter') {
+      // 엔터: 이 줄을 끝내고 바로 아래 줄로. 목록이나 할 일을 쓰던 중이면 같은 기호로 이어 쓴다
+      e.preventDefault();
+      const raw = box.textContent;
+      const lead = /^(\s*(?:[-*]\s+)?\[[ xX]\]\s+|\s*[-*]\s+)(.*)$/.exec(raw);
+      const top = parseFloat(box.style.top);
+      box.blur();
+      if (raw.trim() && !(lead && !lead[2].trim())) startTyping(x, top + rowH * 1.25, lead ? lead[1].replace(/\[[xX]\]/, '[ ]') : '');
     }
   });
   // 치는 동안에도 잠깐씩 저장해서 같이 보는 사람에게 바로 보이게 한다
@@ -791,7 +897,15 @@ function typedBox(row, x, y, text, rowH) {
       rebaseTyping(Number(box.dataset.row), before, server);
     }
   });
-  box.addEventListener('focus', () => sendPresence(true));
+  box.addEventListener('focus', () => {
+    // 서식을 입혀 보여 주던 줄이면 쓴 그대로(기호가 보이게) 바꾸고 커서를 끝에 둔다
+    if (box.className !== 'box' || box.childElementCount) {
+      box.className = 'box';
+      box.textContent = box.dataset.raw || '';
+      if (box.firstChild) getSelection().collapse(box.firstChild, box.firstChild.length);
+    }
+    sendPresence(true);
+  });
   box.addEventListener('blur', () => {
     clearTimeout(timer);
     saveTyped(box, x, true);
@@ -800,14 +914,24 @@ function typedBox(row, x, y, text, rowH) {
   return box;
 }
 
-function startTyping(x, y) {
+function startTyping(x, y, lead = '') {
   const rowH = rowHeightOf(state.current);
   const lines = bucket(state.lines, state.current);
   let row = Math.max(0, Math.floor(y / rowH)); // 그 자리의 줄 번호. 이미 쓰는 번호면 아래의 빈 번호
   while (lines.has(row)) row++;
   const box = typedBox(row, x, Math.round(y - rowH * 0.25), '', rowH);
   $('typed').append(box);
-  setTimeout(() => box.focus(), 0);
+  // 바로 초점을 준다(늦게 주면 빨리 친 첫 글자를 놓친다). 브라우저가 초점을 도로 가져간 경우에만 한 번 더 준다
+  const focus = () => {
+    if (document.activeElement === box || !box.isConnected) return;
+    box.focus();
+    if (lead && !box.textContent) {
+      box.textContent = lead;
+      getSelection().collapse(box.firstChild, lead.length);
+    }
+  };
+  focus();
+  setTimeout(focus, 0);
 }
 
 /** 입력 칸의 글을 저장한다. [done]이면 입력을 끝낸 것(칸을 다시 그린다), 아니면 치는 중의 중간 저장. */
@@ -816,7 +940,8 @@ function saveTyped(box, x, done) {
   if (!noteId || !box.isConnected) return;
   const row = Number(box.dataset.row);
   const raw = box.textContent.replace(/\n/g, ' ');
-  const text = done ? raw.trim() : raw;
+  // 기호만 있고 내용이 없는 줄(엔터로 이어 쓰다 만 "- ")은 빈 줄로 본다
+  const text = done ? (/^(?:[-*]\s*)?(?:\[[ xX]\])?$/.test(raw.trim()) ? '' : raw.trim()) : raw;
   const lines = bucket(state.lines, noteId);
   const id = `${noteId}:${row}`;
   const old = lines.get(row);
@@ -864,14 +989,145 @@ function rebaseTyping(row, before, server) {
   if (box.firstChild) sel.collapse(box.firstChild, Math.min(next, merged.length));
 }
 
-function renderLines() {
-  const lines = [...(state.lines.get(state.current)?.entries() || [])]
+// ------------------------------------------------------------------ 글 줄의 간단한 서식(마크다운의 일부)
+/** 한 줄이 어떤 줄인지 본다: 제목(#), 할 일([ ]), 목록(-), 인용(>), 보통 글. */
+function mdParse(text) {
+  const t = text.trim();
+  let m;
+  if ((m = /^(#{1,3})\s+(.+)$/.exec(t))) return { kind: 'h' + m[1].length, body: m[2] };
+  if ((m = /^(?:[-*]\s+)?\[([ xX])\]\s*(.*)$/.exec(t))) return { kind: 'check', done: m[1] !== ' ', body: m[2] };
+  if ((m = /^[-*•]\s+(.+)$/.exec(t))) return { kind: 'bullet', body: m[1] };
+  if ((m = /^>\s?(.+)$/.exec(t))) return { kind: 'quote', body: m[1] };
+  return { kind: 'p', body: t };
+}
+
+/** 날짜로 보이는 말. 웹은 표시만 하고, 일정으로 넣는 일은 앱이 한다. */
+const DATE_WORDS = /(\d{1,2}\s*월\s*\d{1,2}\s*일|(?<![\d.])(?:1[0-2]|0?[1-9])\/(?:3[01]|[12]\d|0?[1-9])(?![\d/])|(?:이번|다음|담|다다음)\s*주\s*[월화수목금토일](?:요일)?|[월화수목금토일]요일|오늘|내일|모레)/g;
+
+/** 줄 안의 **굵게**, `코드`, 날짜를 꾸며 [el]에 넣는다. 전부 DOM으로 만든다(글을 HTML로 해석하지 않는다). */
+function mdInline(el, text, dates) {
+  for (const part of text.split(/(\*\*[^*]+\*\*|`[^`]+`)/)) {
+    if (!part) continue;
+    if (part.startsWith('**') && part.length > 4) {
+      const b = document.createElement('strong');
+      b.textContent = part.slice(2, -2);
+      el.append(b);
+    } else if (part.startsWith('`') && part.length > 2) {
+      const c = document.createElement('code');
+      c.className = 'md-code';
+      c.textContent = part.slice(1, -1);
+      el.append(c);
+    } else if (dates) {
+      for (const piece of part.split(DATE_WORDS)) {
+        if (!piece) continue;
+        DATE_WORDS.lastIndex = 0;
+        if (DATE_WORDS.test(piece) && piece.match(DATE_WORDS)?.[0] === piece) {
+          const mark = document.createElement('mark');
+          mark.textContent = piece;
+          el.append(mark);
+        } else el.append(piece);
+      }
+      DATE_WORDS.lastIndex = 0;
+    } else el.append(part);
+  }
+}
+
+/** [el]에 한 줄을 서식을 입혀 그린다. [onToggle]이 있으면 할 일의 네모를 눌러 끝냄/안 끝냄을 바꿀 수 있다. */
+function mdRender(el, text, onToggle, dates = false) {
+  const { kind, done, body } = mdParse(text);
+  el.replaceChildren();
+  if (kind === 'p') return void mdInline(el, body, dates);
+  el.classList.add(kind === 'check' ? 'md-todo' : 'md-' + kind);
+  if (kind === 'check') {
+    el.classList.toggle('md-done', done);
+    const check = document.createElement('span');
+    check.className = 'md-check';
+    check.setAttribute('role', 'checkbox');
+    check.setAttribute('aria-checked', String(done));
+    check.textContent = done ? '✓' : '';
+    if (onToggle) {
+      // pointerdown에서 처리: 글 상자가 고치기 상태로 들어가기 전에 가로챈다
+      check.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onToggle(text.replace(/\[([ xX])\]/, (_, c) => (c === ' ' ? '[x]' : '[ ]')));
+      });
+    }
+    el.append(check);
+  }
+  const span = document.createElement('span');
+  span.className = 'md-text';
+  mdInline(span, body, dates);
+  el.append(span);
+}
+
+/** 줄의 글만 바꾼다(할 일 체크처럼 화면에서 바로 고칠 때). 자리와 그 밖의 정보는 그대로 둔다. */
+function setLineText(noteId, row, text) {
+  if (!canEdit(noteId)) return;
+  const lines = bucket(state.lines, noteId);
+  const old = lines.get(row);
+  if (!old || old.t === text) return;
+  const data = { ...old, t: text, m: 1 };
+  lines.set(row, data);
+  enqueue({ kind: 'line', id: `${noteId}:${row}`, noteId, data });
+  touchNote(noteId);
+  renderTyped();
+  renderLines();
+}
+
+/** 이 노트의 글 줄을 위에서 아래 순서로. */
+function sortedLines(id) {
+  const rowH = rowHeightOf(id);
+  return [...(state.lines.get(id)?.entries() || [])]
     .filter(([, l]) => (l.t || '').trim())
-    .sort((a, b) => (a[1].y ?? a[0] * rowHeightOf(state.current)) - (b[1].y ?? b[0] * rowHeightOf(state.current)));
-  $('lines').replaceChildren(
-    ...lines.map(([, l]) => {
+    .sort((a, b) => (a[1].y ?? a[0] * rowH) - (b[1].y ?? b[0] * rowH));
+}
+
+/** 노트를 마크다운 글로. 복사와 내려받기에 쓴다. */
+function noteMarkdown(id) {
+  const title = state.notes.get(id)?.title?.trim();
+  return [title ? `# ${title}\n` : null, ...sortedLines(id).map(([, l]) => l.t.trim())].filter((x) => x != null).join('\n') + '\n';
+}
+
+/** 문서: 손글씨가 글로 바뀐 줄과 키보드로 친 줄을 한 장의 글로 보여 준다. 줄을 누르면 종이의 그 자리로 간다. */
+function renderLines() {
+  const id = state.current;
+  if (!id) return;
+  const lines = sortedLines(id);
+  const rowH = rowHeightOf(id);
+  $('doc-empty').hidden = lines.length > 0;
+  $('doc-body').replaceChildren(
+    ...lines.map(([row, l]) => {
+      const div = document.createElement('div');
+      div.dataset.row = row;
+      mdRender(div, l.t, canEdit(id) ? (next) => setLineText(id, row, next) : null, !/^#{1,3}\s/.test(l.t.trim()));
+      div.onclick = () => {
+        const y = l.y ?? row * rowH;
+        $('paper-wrap').scrollTo({ top: Math.max(0, y - rowH * 2), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+        const box = $('typed').querySelector(`.box[data-row="${row}"]`);
+        if (box) (box.classList.add('flash'), setTimeout(() => box.classList.remove('flash'), 900));
+      };
+      return div;
+    }),
+  );
+  // 날짜가 든 줄을 따로 모아 보여 준다
+  const found = [];
+  for (const [, l] of lines) {
+    const { kind, body } = mdParse(l.t);
+    if (kind[0] === 'h') continue; // 제목("오늘 배운 것")은 일정이 아니다
+    const hit = body.match(DATE_WORDS);
+    if (hit) found.push([hit[0], body.replace(/\*\*|`/g, '')]);
+  }
+  $('events').hidden = !found.length;
+  $('event-list').replaceChildren(
+    ...found.slice(0, 12).map(([when, text]) => {
       const li = document.createElement('li');
-      li.textContent = l.t.trim();
+      const w = document.createElement('span');
+      w.className = 'when';
+      w.textContent = when.replace(/\s+/g, ' ');
+      const t = document.createElement('span');
+      t.textContent = text;
+      li.append(w, t);
       return li;
     }),
   );
@@ -1052,7 +1308,9 @@ function renderColors() {
   const colors = hl ? HIGHLIGHTER_COLORS : PEN_COLORS;
   const current = hl ? state.hlColor : state.penColor;
   $('colors').hidden = state.tool === 'eraser' || state.tool === 'text';
-  $('width').hidden = state.tool !== 'pen';
+  $('widths').hidden = state.tool !== 'pen';
+  $('gap-style').hidden = $('colors').hidden;
+  for (const b of $('widths').children) b.setAttribute('aria-pressed', String(Number(b.dataset.w) === state.penWidth));
   $('colors').replaceChildren(
     ...colors.map((c, i) => {
       const b = document.createElement('button');
@@ -1069,23 +1327,83 @@ function renderColors() {
   );
 }
 
-for (const b of document.querySelectorAll('[data-tool]')) {
-  b.onclick = () => {
-    state.tool = b.dataset.tool;
-    for (const o of document.querySelectorAll('[data-tool]')) o.setAttribute('aria-pressed', String(o === b));
-    $('paper-wrap').dataset.tool = state.tool;
-    renderColors();
-  };
+function setTool(tool) {
+  state.tool = tool;
+  for (const o of document.querySelectorAll('#tools [data-tool]')) o.setAttribute('aria-pressed', String(o.dataset.tool === tool));
+  $('paper-wrap').dataset.tool = tool;
+  renderColors();
 }
+for (const b of document.querySelectorAll('#tools [data-tool]')) b.onclick = () => setTool(b.dataset.tool);
 
-$('new-note').onclick = () => {
+// 새 노트의 서식: 종이 모양과, 미리 적어 둘 줄(줄 번호와 글). 글은 보통의 "키보드로 쓴 줄"이라 앱에서도 그대로 보인다.
+const TEMPLATES = [
+  { id: 'blank', name: '빈 노트', hint: '줄 종이 한 장', paper: 'lined', sheet: ['', '', '', ''], lines: [] },
+  { id: 'lecture', name: '강의 노트', hint: '배운 것, 과제, 질문', paper: 'lined', title: () => `강의 노트 ${today()}`, sheet: ['h', '', '', 'h', 'c'],
+    lines: [[0, '# 오늘 배운 것'], [1, '- 핵심 내용'], [5, '## 과제와 시험'], [6, '[ ] 과제 이름과 마감일'], [9, '## 질문']] },
+  { id: 'meeting', name: '회의록', hint: '안건, 정한 것, 맡은 일', paper: 'lined', title: () => `회의록 ${today()}`, sheet: ['h', '', 'h', '', 'c'],
+    lines: [[0, '# 안건'], [1, '- 첫 번째 안건'], [4, '## 정한 것'], [5, '- 결정한 내용'], [8, '## 맡은 일'], [9, '[ ] 할 일, 맡은 사람, 기한']] },
+  { id: 'todo', name: '할 일', hint: '오늘과 이번 주', paper: 'dots', title: () => `할 일 ${today()}`, sheet: ['h', 'c', 'c', 'c'],
+    lines: [[0, '# 오늘'], [1, '[ ] 가장 먼저 할 일'], [2, '[ ] 그다음 할 일'], [5, '## 이번 주'], [6, '[ ] 이번 주 안에 할 일']] },
+  { id: 'week', name: '주간 계획', hint: '월요일부터 금요일', paper: 'grid', title: () => `주간 계획 ${today()}`, sheet: ['h', '', 'h', '', 'h'],
+    lines: [[0, '## 월요일'], [3, '## 화요일'], [6, '## 수요일'], [9, '## 목요일'], [12, '## 금요일']] },
+  { id: 'cornell', name: '코넬 노트', hint: '핵심어, 필기, 요약', paper: 'lined', title: () => `코넬 노트 ${today()}`, sheet: ['h', '', '', '', 'h'],
+    lines: [[0, '## 핵심어'], [3, '## 필기'], [10, '## 요약'], [11, '> 수업이 끝난 뒤 두세 줄로 줄여 적습니다']] },
+];
+const today = () => { const d = new Date(); return `${d.getMonth() + 1}월 ${d.getDate()}일`; };
+
+function createNote(templateId = 'blank') {
+  const tpl = TEMPLATES.find((t) => t.id === templateId) || TEMPLATES[0];
   const id = newId();
   const now = Date.now();
-  state.notes.set(id, { title: '', rowHeight: 64, createdAt: now, updatedAt: now });
-  enqueue({ kind: 'note', id, data: state.notes.get(id) });
+  const rowH = 64;
+  const note = { title: tpl.title?.() || '', rowHeight: rowH, createdAt: now, updatedAt: now };
+  if (tpl.paper !== 'lined') note.paper = tpl.paper;
+  if (state.filter.startsWith('folder:')) note.subject = state.filter.slice(7); // 폴더를 보던 중이면 그 폴더에
+  state.notes.set(id, note);
+  enqueue({ kind: 'note', id, data: note });
+  const lines = bucket(state.lines, id);
+  for (const [row, t] of tpl.lines) {
+    const data = { t, m: 1, x: 40, y: Math.round(row * rowH + rowH * 0.46) };
+    lines.set(row, data);
+    enqueue({ kind: 'line', id: `${id}:${row}`, noteId: id, data });
+  }
+  if (state.filter === 'trash') state.filter = 'all';
+  $('new-menu').open = false;
   openNote(id);
-  $('title').focus();
-};
+  if (tpl.lines.length) setTool('text');
+  else $('title').focus();
+}
+$('new-note').onclick = () => createNote();
+
+/** 서식 고르는 단추들(작은 종이 그림 + 이름). 새 노트 옆의 메뉴와 빈 화면 두 곳에 놓는다. */
+function templateButtons() {
+  return TEMPLATES.map((tpl) => {
+    const b = document.createElement('button');
+    b.className = 'tpl';
+    b.dataset.template = tpl.id;
+    const sheet = document.createElement('span');
+    sheet.className = 'sheet';
+    sheet.setAttribute('aria-hidden', 'true');
+    for (const kind of tpl.sheet) {
+      const i = document.createElement('i');
+      if (kind) i.className = kind;
+      sheet.append(i);
+    }
+    const name = document.createElement('b');
+    name.textContent = tpl.name;
+    const hint = document.createElement('small');
+    hint.textContent = tpl.hint;
+    b.append(sheet, name, hint);
+    b.onclick = () => createNote(tpl.id);
+    return b;
+  });
+}
+$('templates').replaceChildren(...templateButtons());
+$('starts').replaceChildren(...templateButtons());
+// 펼친 메뉴는 바깥을 누르면 닫는다
+document.addEventListener('pointerdown', (e) => {
+  for (const d of [$('more'), $('new-menu')]) if (d.open && !d.contains(e.target)) d.open = false;
+});
 
 let titleTimer = null;
 $('title').oninput = () => {
@@ -1103,7 +1421,6 @@ $('delete-note').onclick = () => {
 
 $('back').onclick = () => openNote(null);
 $('search').oninput = (e) => ((state.query = e.target.value), renderList());
-$('filter').onchange = (e) => ((state.filter = e.target.value), renderList());
 $('fav').onclick = () => {
   const note = state.notes.get(state.current);
   if (!note) return;
@@ -1135,18 +1452,69 @@ $('restore').onclick = () => {
   touchNote(state.current);
   renderNote();
 };
-fillSelect($('width'), PEN_WIDTHS.map(([w, label]) => [String(w), `굵기: ${label}`]), String(state.penWidth));
-$('width').onchange = (e) => {
-  state.penWidth = Number(e.target.value) || 3;
-  localStorage.setItem('inkpick.penWidth', String(state.penWidth));
+$('widths').replaceChildren(
+  ...PEN_WIDTHS.map(([w, label]) => {
+    const b = document.createElement('button');
+    b.dataset.w = w;
+    b.setAttribute('aria-label', `굵기: ${label}`);
+    b.title = label;
+    const dot = document.createElement('i');
+    dot.style.width = dot.style.height = Math.round(3 + w * 1.9) + 'px';
+    b.append(dot);
+    b.onclick = () => {
+      state.penWidth = w;
+      localStorage.setItem('inkpick.penWidth', String(w));
+      renderColors();
+    };
+    return b;
+  }),
+);
+// 문서 펼치기: 고른 것을 이 브라우저에 기억한다
+$('toggle-doc').onclick = () => {
+  state.doc = !state.doc;
+  try { localStorage.setItem('inkpick.doc', state.doc ? '1' : '0'); } catch {}
+  renderNote();
 };
+$('doc-copy').onclick = async () => {
+  const b = $('doc-copy');
+  try {
+    await navigator.clipboard.writeText(noteMarkdown(state.current));
+    b.textContent = '복사했습니다';
+  } catch {
+    b.textContent = '복사하지 못했습니다';
+  }
+  setTimeout(() => (b.textContent = '복사'), 1500);
+};
+$('doc-save').onclick = () => {
+  const name = (state.notes.get(state.current)?.title || '잉크픽 노트').replace(/[\\/:*?"<>|]/g, ' ').trim();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([noteMarkdown(state.current)], { type: 'text/markdown;charset=utf-8' }));
+  a.download = `${name}.md`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+$('open-help').onclick = () => $('help').showModal();
 $('undo').onclick = () => stepHistory(true);
 $('redo').onclick = () => stepHistory(false);
 window.addEventListener('keydown', (e) => {
-  // 글을 치는 중의 Ctrl+Z는 그 글의 되돌리기다
-  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'z' || e.target.closest?.('input, [contenteditable], dialog')) return;
+  // 글을 치는 중에는 가로채지 않는다(Ctrl+Z도 그 글의 되돌리기다)
+  if (e.target.closest?.('input, select, [contenteditable], dialog') || e.isComposing || $('app').hidden) return;
+  const key = e.key.toLowerCase();
+  if (e.ctrlKey || e.metaKey) {
+    if (key !== 'z') return;
+    e.preventDefault();
+    return void stepHistory(!e.shiftKey);
+  }
+  if (e.altKey) return;
+  // 글자키. e.code로 본다: 한글 자판 상태여도 같은 자리의 키가 통하게
+  const tool = { KeyP: 'pen', KeyH: 'highlighter', KeyE: 'eraser', KeyT: 'text' }[e.code];
+  if (tool && state.current && canEdit(state.current)) setTool(tool);
+  else if (e.code === 'KeyD' && state.current) $('toggle-doc').click();
+  else if (e.code === 'KeyN') createNote();
+  else if (e.key === '/') $('search').focus();
+  else if (e.key === '?') $('help').showModal();
+  else return;
   e.preventDefault();
-  stepHistory(!e.shiftKey);
 });
 
 // ------------------------------------------------------------------ 설정 창

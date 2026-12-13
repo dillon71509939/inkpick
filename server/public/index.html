@@ -91,9 +91,9 @@
   </section>
 </main>
 
-<!-- 로그인 후 -->
+<!-- 로그인 후: 왼쪽 길잡이 | 노트 목록 | 종이 -->
 <div id="app" hidden>
-  <aside id="side">
+  <aside id="rail">
     <header>
       <span class="brand small"><svg class="logo still" viewBox="0 0 52 52" aria-hidden="true">
       <rect class="logo-tile" width="52" height="52" rx="14" fill="#2b4a80"/>
@@ -104,50 +104,114 @@
     </svg><strong>잉크픽</strong></span>
       <span id="sync-state" title="서버와의 연결 상태">연결 중</span>
     </header>
-    <button id="new-note" class="primary">새 노트</button>
-    <input id="search" type="search" placeholder="노트 검색" aria-label="노트 검색">
-    <select id="filter" aria-label="보여 줄 노트"></select>
-    <div id="invites" aria-live="polite"></div>
-    <ul id="notes"></ul>
+    <div class="new">
+      <button id="new-note" class="primary">새 노트</button>
+      <details id="new-menu">
+        <summary aria-label="서식을 골라 새 노트 만들기" title="서식 고르기">▾</summary>
+        <div id="templates" class="pop"></div>
+      </details>
+    </div>
+    <ul id="filters" aria-label="보여 줄 노트"></ul>
     <footer>
       <span id="who"></span>
+      <button id="open-help" class="link" title="단축키와 서식 쓰는 법 (?)">도움말</button>
       <button id="open-settings" class="link">설정</button>
     </footer>
   </aside>
 
+  <section id="list" aria-label="노트 목록">
+    <input id="search" type="search" placeholder="제목과 내용에서 찾기" aria-label="노트 찾기">
+    <h2 id="list-title"></h2>
+    <div id="invites" aria-live="polite"></div>
+    <ul id="notes"></ul>
+    <p id="list-empty" hidden></p>
+  </section>
+
   <section id="editor">
-    <p id="empty">왼쪽에서 노트를 고르거나 새 노트를 만드세요.</p>
+    <div id="empty">
+      <h2>무엇을 적을까요</h2>
+      <p>서식을 고르면 종이와 뼈대가 준비됩니다. 태블릿 앱에서 손으로 쓴 필기도 여기에 그대로 나타납니다.</p>
+      <div class="starts" id="starts"></div>
+    </div>
     <div id="note" hidden>
       <div id="bar">
         <button id="back" class="link" aria-label="노트 목록으로">←</button>
         <button id="fav" class="link" aria-pressed="false" aria-label="즐겨찾기" title="즐겨찾기">☆</button>
         <input id="title" placeholder="제목" aria-label="제목">
         <span id="peers" aria-label="지금 같이 보고 있는 사람"></span>
+        <button id="toggle-doc" aria-pressed="false" title="필기를 글로 바꾼 문서를 옆에 펼칩니다 (D)">문서</button>
         <button id="open-share">공유</button>
-        <select id="folder" aria-label="폴더" title="폴더"></select>
-        <div id="tools" role="toolbar" aria-label="도구">
-          <button data-tool="pen" aria-pressed="true">펜</button>
-          <button data-tool="highlighter" aria-pressed="false">형광펜</button>
-          <button data-tool="eraser" aria-pressed="false">지우개</button>
-          <button data-tool="text" aria-pressed="false">글자</button>
-          <span id="colors"></span>
-          <select id="width" aria-label="펜 굵기" title="펜 굵기"></select>
-          <button id="undo" aria-label="실행 취소" title="실행 취소 (Ctrl+Z)" disabled>↶</button>
-          <button id="redo" aria-label="다시 실행" title="다시 실행 (Ctrl+Shift+Z)" disabled>↷</button>
-          <select id="paper-kind" aria-label="종이 모양" title="종이 모양"></select>
-          <button id="delete-note" class="link danger">삭제</button>
-        </div>
+        <details id="more">
+          <summary aria-label="노트 설정" title="폴더, 종이, 삭제">⋯</summary>
+          <div id="more-menu" class="pop">
+            <label>폴더 <select id="folder"></select></label>
+            <label>종이 <select id="paper-kind"></select></label>
+            <button id="delete-note" class="link danger">휴지통으로 옮기기</button>
+          </div>
+        </details>
       </div>
       <p id="shared-bar" hidden></p>
       <p id="trash-bar" hidden>휴지통에 있는 노트입니다. 30일 뒤 완전히 지워집니다. <button id="restore">되살리기</button></p>
-      <div id="paper-wrap"><canvas id="paper"></canvas><div id="typed"></div><div id="cursors" aria-hidden="true"></div></div>
-      <details id="text-panel" open>
-        <summary>변환 텍스트 <small>손글씨 인식은 앱에서 합니다</small></summary>
-        <ol id="lines"></ol>
-      </details>
+      <div id="stage">
+        <div id="sheet">
+          <div id="paper-wrap"><canvas id="paper"></canvas><div id="typed"></div><div id="cursors" aria-hidden="true"></div></div>
+      <!-- 도구 줄: 종이 아래에 떠 있다. 글자키로도 고른다(P, H, E, T) -->
+          <div id="tools" role="toolbar" aria-label="도구">
+            <button data-tool="pen" aria-pressed="true" aria-label="펜" title="펜 (P)"><svg viewBox="0 0 24 24"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 013 3L8 19l-4 1z"/><path d="M14.5 6.5l3 3"/></svg></button>
+            <button data-tool="highlighter" aria-pressed="false" aria-label="형광펜" title="형광펜 (H)"><svg viewBox="0 0 24 24"><path d="M9 14l-3 3v3h3l3-3"/><path d="M9 14l7.5-8.5a2 2 0 013 0l0 0a2 2 0 010 3L12 17z"/><path d="M14 21h6"/></svg></button>
+            <button data-tool="eraser" aria-pressed="false" aria-label="지우개" title="지우개 (E)"><svg viewBox="0 0 24 24"><path d="M8 20l-4.5-4.5a2 2 0 010-3L13 3a2 2 0 013 0l5 5a2 2 0 010 3l-9 9z"/><path d="M8.5 7.5l8 8"/><path d="M8 20h12"/></svg></button>
+            <button data-tool="text" aria-pressed="false" aria-label="글자" title="키보드로 쓰기 (T)"><svg viewBox="0 0 24 24"><path d="M5 6V4h14v2"/><path d="M12 4v16"/><path d="M9 20h6"/></svg></button>
+            <span class="gap" id="gap-style"></span>
+            <span id="colors"></span>
+            <span id="widths" role="group" aria-label="펜 굵기"></span>
+            <span class="gap"></span>
+            <button id="undo" aria-label="실행 취소" title="실행 취소 (Ctrl+Z)" disabled><svg viewBox="0 0 24 24"><path d="M9 7L4 12l5 5"/><path d="M4 12h10a6 6 0 010 12"/></svg></button>
+            <button id="redo" aria-label="다시 실행" title="다시 실행 (Ctrl+Shift+Z)" disabled><svg viewBox="0 0 24 24"><path d="M15 7l5 5-5 5"/><path d="M20 12H10a6 6 0 000 12"/></svg></button>
+          </div>
+        </div>
+        <aside id="doc" aria-label="문서">
+          <header>
+            <h2>문서</h2>
+            <button id="doc-copy" title="문서의 글을 복사합니다">복사</button>
+            <button id="doc-save" title="마크다운 파일(.md)로 내려받습니다">내려받기</button>
+          </header>
+          <div id="doc-scroll">
+            <div id="doc-body"></div>
+            <p id="doc-empty" hidden>아직 글이 없습니다.<br>앱에서 손으로 쓰면 인식된 글이 여기에 쌓입니다. 웹에서는 <kbd>T</kbd>를 누르고 종이를 눌러 바로 칠 수 있습니다.</p>
+            <section id="events" hidden>
+              <h3>이 노트에서 찾은 날짜</h3>
+              <p>플래너와 캘린더에 넣는 일은 앱이 합니다.</p>
+              <ul id="event-list"></ul>
+            </section>
+          </div>
+        </aside>
+      </div>
     </div>
   </section>
 </div>
+<!-- 도움말 창 -->
+<dialog id="help" aria-labelledby="help-title">
+  <form method="dialog" class="dialog-head">
+    <h2 id="help-title">도움말</h2>
+    <button class="link" aria-label="닫기">✕</button>
+  </form>
+  <section>
+    <h3>글자키</h3>
+    <p class="hint"><kbd>P</kbd> 펜 &nbsp; <kbd>H</kbd> 형광펜 &nbsp; <kbd>E</kbd> 지우개 &nbsp; <kbd>T</kbd> 키보드로 쓰기<br>
+      <kbd>D</kbd> 문서 펼치기 &nbsp; <kbd>N</kbd> 새 노트 &nbsp; <kbd>/</kbd> 찾기 &nbsp; <kbd>Ctrl</kbd>+<kbd>Z</kbd> 실행 취소</p>
+  </section>
+  <section>
+    <h3>키보드로 쓸 때의 서식</h3>
+    <p class="hint"><kbd>#</kbd> 큰 제목 &nbsp; <kbd>##</kbd> 작은 제목 &nbsp; <kbd>-</kbd> 목록 &nbsp; <kbd>&gt;</kbd> 인용<br>
+      <kbd>[ ]</kbd> 할 일 (네모를 누르면 끝낸 일이 됩니다)<br>
+      <kbd>**굵게**</kbd> &nbsp; <kbd>`코드`</kbd><br>
+      줄을 다 쓰고 <kbd>Enter</kbd>를 누르면 다음 줄로 넘어갑니다. 서식 기호는 그 줄을 고칠 때만 보입니다.</p>
+  </section>
+  <section>
+    <h3>앱과 웹이 나눠 하는 일</h3>
+    <p class="hint">손글씨를 글로 바꾸는 일과 일정 등록은 태블릿 앱이 합니다. 웹은 그 결과를 문서로 보여 주고, 큰 화면에서 정리하고 같이 고치는 곳입니다.</p>
+  </section>
+</dialog>
 <!-- 공유 창 -->
 <dialog id="share" aria-labelledby="share-title">
   <form method="dialog" class="dialog-head">
@@ -218,7 +282,7 @@
     <h3>정보</h3>
     <p><a href="privacy.html" target="_blank" rel="noopener">개인정보 처리방침</a></p>
     <p><a href="https://github.com/dillon71509939/inkpick/releases/latest" target="_blank" rel="noopener">안드로이드 앱 받기</a></p>
-    <p class="muted">손글씨를 글로 바꾸는 일, 일정 찾기, 시간표, 플래너는 앱에서 합니다. 웹은 노트를 보고 고치는 곳입니다.</p>
+    <p class="muted">손글씨를 글로 바꾸는 일, 일정 등록, 시간표, 플래너는 앱에서 합니다. 웹은 노트를 문서로 보고, 정리하고, 같이 고치는 곳입니다.</p>
     <p class="muted" id="server-version"></p>
   </section>
   <section>
