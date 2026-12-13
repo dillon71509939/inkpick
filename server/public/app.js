@@ -39,7 +39,8 @@ const state = {
   penWidth: Number(localStorage.getItem('inkpick.penWidth')) || 3,
   drawing: null, // 긋고 있는 획
   query: '',
-  sel: { lines: new Set(), strokes: new Set() }, // 선택 도구로 고른 글 줄(줄 번호)과 획(id)
+  images: new Map(), // 노트 id → (그림 id → { x, y, w, h, src })
+  sel: { lines: new Set(), strokes: new Set(), images: new Set() }, // 선택 도구로 고른 글 줄(줄 번호), 획(id), 그림(id)
   drag: null, // 끌고 있는 것: { kind: 'move' | 'marquee', … }
   doc: (() => { try { return (localStorage.getItem('inkpick.doc') ?? (innerWidth > 1080 ? '1' : '0')) === '1'; } catch { return false; } })(), // 문서를 옆에 펼쳤는가
   filter: 'all', // all | fav | trash | folder:<id>
@@ -121,11 +122,18 @@ function schedulePush(delay = 250) {
 async function push() {
   if (pushing || state.queue.length === 0) return;
   pushing = true;
-  const batch = state.queue.slice(0, 500);
+  // 한 번에 500개까지, 그림이 섞여 있으면 합쳐서 4MB쯤까지만 보낸다(요청 크기 제한)
+  let bytes = 0;
+  const batch = [];
+  for (const r of state.queue.slice(0, 500)) {
+    bytes += r.data?.src?.length ?? 200;
+    if (batch.length && bytes > 4_000_000) break;
+    batch.push(r);
+  }
   try {
     // 글 줄은 "서버가 마지막으로 알던 글"(base)을 같이 보낸다. 그 사이 다른 사람이 고쳤으면 서버가 둘을 합친다
     const records = batch.map((r) => (r.kind === 'line' && !r.deleted ? { ...r, base: state.lineBase.get(r.id) ?? '' } : r));
-    const { applied } = await api('POST', '/api/sync', { device: DEVICE, records });
+    const { applied } = await api('POST', '/api/sync', { device: DEVICE, caps: ['image'], records });
     for (const a of applied ?? []) state.acked.set(`${a.kind}/${a.id}`, a.seq);
     for (const r of batch) {
       // 이제 서버는 내가 보낸 글까지 알고 있다
@@ -174,7 +182,7 @@ function pull() {
 async function pullOnce() {
   try {
     for (;;) {
-      const { records, more, shares } = await api('GET', `/api/sync?since=${state.since}&limit=1000`);
+      const { records, more, shares } = await api('GET', `/api/sync?since=${state.since}&limit=1000&caps=image`);
       for (const r of records) {
         applyRemote(r);
         state.since = Math.max(state.since, r.seq);
@@ -198,6 +206,7 @@ function applyShares(shares) {
     state.notes.delete(id);
     state.strokes.delete(id);
     state.lines.delete(id);
+    state.images.delete(id);
     state.queue = state.queue.filter((r) => r.id !== id && r.noteId !== id); // 보내려던 것도 버린다
     if (state.current === id) {
       state.current = null;
@@ -257,6 +266,7 @@ function applyRemote(r) {
       state.notes.delete(r.id);
       state.strokes.delete(r.id);
       state.lines.delete(r.id);
+      state.images.delete(r.id);
       if (state.current === r.id) state.current = null;
     } else state.notes.set(r.id, r.data);
   } else if (r.kind === 'folder') {
@@ -266,6 +276,10 @@ function applyRemote(r) {
     const map = bucket(state.strokes, r.noteId);
     if (r.deleted) map.delete(r.id);
     else map.set(r.id, r.data);
+  } else if (r.kind === 'image' && r.noteId) {
+    const map = bucket(state.images, r.noteId);
+    if (r.deleted) map.delete(r.id);
+    else if (isImageData(r.data)) map.set(r.id, r.data);
   } else if (r.kind === 'line' && r.noteId) {
     const map = bucket(state.lines, r.noteId);
     const row = Number(r.id.slice(r.id.lastIndexOf(':') + 1));
@@ -499,7 +513,7 @@ const thumbs = new Map();
 function thumbOf(id, note) {
   const strokes = state.strokes.get(id);
   const lines = state.lines.get(id);
-  const key = [strokes?.size || 0, [...(strokes?.keys() || [])].pop() || '', lines?.size || 0, note.rowHeight || 64, note.updatedAt || 0].join(':');
+  const key = [strokes?.size || 0, [...(strokes?.keys() || [])].pop() || '', lines?.size || 0, note.rowHeight || 64, note.updatedAt || 0, state.images.get(id)?.size || 0].join(':');
   const had = thumbs.get(id);
   if (had?.key === key) return had.canvas;
   const W = 46, H = 60, ratio = 2;
@@ -523,6 +537,9 @@ function thumbOf(id, note) {
     for (let i = 1; i < st.p.length; i += 2) c.lineTo(st.p[i][0], st.p[i][1]);
     c.stroke();
   }
+  // 그림은 자리만 옅게
+  c.fillStyle = '#cfd8e6';
+  for (const im of state.images.get(id)?.values() || []) c.fillRect(im.x, im.y, im.w, im.h);
   // 키보드로 쓴 줄은 글자 대신 막대로
   c.fillStyle = '#9aa5b8';
   for (const l of lines?.values() || []) {
@@ -673,6 +690,7 @@ function drawPaper() {
   let maxY = 0;
   for (const s of strokes) for (const p of s.p) (maxX = Math.max(maxX, p[0])), (maxY = Math.max(maxY, p[1]));
   for (const l of state.lines.get(id)?.values() || []) if (l.y != null) maxY = Math.max(maxY, l.y);
+  for (const im of state.images.get(id)?.values() || []) (maxX = Math.max(maxX, im.x + im.w)), (maxY = Math.max(maxY, im.y + im.h));
   const width = Math.max(wrap.clientWidth, Math.ceil(maxX + 80));
   const height = Math.max(wrap.clientHeight, Math.ceil(maxY / rowH + 6) * rowH);
   const ratio = window.devicePixelRatio || 1;
@@ -710,6 +728,20 @@ function drawPaper() {
   }
   // 끌어 옮기는 중인 획은 옮겨질 자리에 흐리게 그린다
   const [mdx, mdy] = dragDelta();
+  // 그림은 종이 바로 위, 필기 아래에 놓인다
+  for (const [iid, im] of state.images.get(id) || []) {
+    const el = pictureOf(iid, im.src);
+    const moving = state.sel.images.has(iid) && (mdx || mdy);
+    const box = state.drag?.kind === 'resize' && state.drag.id === iid ? state.drag.now : im;
+    if (el.complete && el.naturalWidth) {
+      ctx.globalAlpha = moving ? 0.6 : 1;
+      ctx.drawImage(el, box.x + (moving ? mdx : 0), box.y + (moving ? mdy : 0), box.w, box.h);
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.fillStyle = '#e9edf3'; // 아직 읽는 중이면 자리만 표시
+      ctx.fillRect(box.x, box.y, box.w, box.h);
+    }
+  }
   const all = state.strokes.get(id);
   movingStrokes = mdx || mdy ? { set: new Set([...state.sel.strokes].map((sid) => all?.get(sid)).filter(Boolean)), dx: mdx, dy: mdy } : null;
   // 형광펜을 먼저(글씨 아래에), 그 위에 펜
@@ -772,16 +804,24 @@ paper.addEventListener('pointerdown', (e) => {
   if (state.tool === 'select') {
     // 고른 것 위에서 누르면 옮기기, 글 줄이나 획을 누르면 그것을 골라 바로 옮기기, 빈 곳이면 상자를 그려 여러 개 고르기
     document.activeElement?.blur?.();
+    // 그림 하나만 골라 둔 상태에서 오른쪽 아래 모서리를 잡으면 크기 바꾸기
+    const sole = soleImage();
+    if (sole && Math.abs(x - (sole[1].x + sole[1].w)) <= 16 && Math.abs(y - (sole[1].y + sole[1].h)) <= 16) {
+      state.drag = { kind: 'resize', id: sole[0], from: sole[1], now: sole[1] };
+      return void renderSel();
+    }
     const row = hitLine(x, y);
     const sid = row == null ? hitStroke(x, y) : null;
+    const pid = row == null && !sid ? hitImage(x, y) : null;
     const b = selBounds();
-    const onSel = (row != null && state.sel.lines.has(row)) || (sid && state.sel.strokes.has(sid)) || (b && x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1);
+    const onSel = (row != null && state.sel.lines.has(row)) || (sid && state.sel.strokes.has(sid)) || (pid && state.sel.images.has(pid)) || (b && x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1);
     if (!onSel) {
       if (!e.shiftKey) clearSel();
       if (row != null) state.sel.lines.add(row);
       else if (sid) state.sel.strokes.add(sid);
+      else if (pid) state.sel.images.add(pid);
     }
-    state.drag = onSel || row != null || sid ? { kind: 'move', x0: x, y0: y, dx: 0, dy: 0 } : { kind: 'marquee', x0: x, y0: y, x1: x, y1: y, keep: e.shiftKey };
+    state.drag = onSel || row != null || sid || pid ? { kind: 'move', x0: x, y0: y, dx: 0, dy: 0 } : { kind: 'marquee', x0: x, y0: y, x1: x, y1: y, keep: e.shiftKey };
     renderSel();
     return void drawPaper();
   }
@@ -805,7 +845,12 @@ paper.addEventListener('pointermove', (e) => {
   if (!paper.hasPointerCapture(e.pointerId)) return;
   if (state.drag) {
     if (state.drag.kind === 'move') (state.drag.dx = cx - state.drag.x0), (state.drag.dy = cy - state.drag.y0);
-    else (state.drag.x1 = cx), (state.drag.y1 = cy);
+    else if (state.drag.kind === 'resize') {
+      // 가로세로 비율을 지키며 키우거나 줄인다
+      const f = state.drag.from;
+      const k = Math.max(40 / f.w, 40 / f.h, Math.min(8000 / f.w, Math.max((cx - f.x) / f.w, (cy - f.y) / f.h)));
+      state.drag.now = { ...f, w: round1(f.w * k), h: round1(f.h * k) };
+    } else (state.drag.x1 = cx), (state.drag.y1 = cy);
     renderSel();
     return void drawPaper();
   }
@@ -860,12 +905,136 @@ function eraseAt(x, y) {
   }
 }
 
+// ------------------------------------------------------------------ 그림(붙여넣기, 끌어다 놓기, 파일 고르기)
+const MAX_IMAGE_CHARS = 340_000; // 그림 하나의 최대 크기(글자 수). 서버의 레코드 한도(512KB)보다 넉넉히 작게
+
+/** 서버나 다른 사람에게서 온 그림 정보가 쓸 수 있는 모양인가. 그림 형식(PNG·JPEG·WebP)만 받는다. */
+function isImageData(d) {
+  return !!d && [d.x, d.y, d.w, d.h].every(Number.isFinite) && d.w > 0 && d.h > 0 && typeof d.src === 'string' && /^data:image\/(png|jpeg|webp);base64,/.test(d.src);
+}
+
+/** 그림을 그릴 수 있게 읽어 둔 것. 다 읽으면 종이를 다시 그린다. */
+const pictures = new Map(); // 그림 id → <img>
+function pictureOf(id, src) {
+  let el = pictures.get(id);
+  if (!el || el.dataset.src !== src) {
+    el = new Image();
+    el.dataset.src = src;
+    el.onload = () => drawPaper();
+    el.src = src;
+    pictures.set(id, el);
+  }
+  return el;
+}
+
+/** 그림 하나의 상태를 바꾸고 서버로 보낸다. [data]가 null이면 지운다. */
+function applyImage(noteId, id, data) {
+  const map = bucket(state.images, noteId);
+  if (data) map.set(id, data);
+  else map.delete(id);
+  enqueue(data ? { kind: 'image', id, noteId, data } : { kind: 'image', id, noteId, deleted: true });
+}
+
+/** 그림들을 넣거나 고치고, 되돌릴 수 있게 기억한다. [changes]는 [id, 전, 후] 목록. */
+function putImages(noteId, changes) {
+  for (const [id, , after] of changes) applyImage(noteId, id, after);
+  remember({ noteId, added: [], removed: [], im: changes });
+  touchNote(noteId);
+  renderSel();
+  drawPaper();
+}
+
+/**
+ * 그림 파일을 노트에 넣는다. 너무 크면 줄여서 넣는다(가로세로 1600px까지, 그래도 크면 더 줄인다).
+ * [at]은 종이에서의 자리. 없으면 지금 보이는 곳의 왼쪽 위.
+ */
+async function addImageFile(file, at) {
+  const noteId = state.current;
+  if (!noteId || !canEdit(noteId) || !file?.type?.startsWith('image/')) return;
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    return void setSync('error', '그림을 읽지 못했습니다');
+  }
+  let scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+  let src = '';
+  for (let i = 0; i < 8; i++) {
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(bitmap.width * scale));
+    c.height = Math.max(1, Math.round(bitmap.height * scale));
+    const g = c.getContext('2d');
+    g.fillStyle = '#fff'; // 투명한 곳은 흰색으로(JPEG에는 투명이 없다)
+    g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(bitmap, 0, 0, c.width, c.height);
+    src = c.toDataURL('image/jpeg', i < 2 ? 0.85 : 0.75);
+    if (src.length <= MAX_IMAGE_CHARS) break;
+    scale *= 0.78;
+  }
+  if (src.length > MAX_IMAGE_CHARS || noteId !== state.current) return void setSync('error', '그림이 너무 큽니다');
+  const wrap = $('paper-wrap');
+  const w = Math.min(bitmap.width, Math.max(160, wrap.clientWidth * 0.6), 720);
+  const data = {
+    x: round1(at ? at[0] : wrap.scrollLeft + 40),
+    y: round1(at ? at[1] : wrap.scrollTop + 40),
+    w: round1(w),
+    h: round1((w * bitmap.height) / bitmap.width),
+    src,
+  };
+  const id = newId();
+  // 넣자마자 옮기고 크기를 바꿀 수 있게 고르기 도구로 바꾸고 그 그림을 골라 둔다
+  setTool('select');
+  state.sel.images.add(id);
+  putImages(noteId, [[id, null, data]]);
+}
+
+// Ctrl+V: 클립보드에 그림이 있으면 지금 연 노트에 넣는다(글을 치던 중이어도 그림이면 그림으로 넣는다)
+document.addEventListener('paste', (e) => {
+  if (!state.current || e.target.closest?.('dialog, #title, #search')) return;
+  const files = [...(e.clipboardData?.items || [])].filter((it) => it.kind === 'file' && it.type.startsWith('image/')).map((it) => it.getAsFile());
+  if (!files.length) return;
+  e.preventDefault();
+  for (const f of files) addImageFile(f);
+});
+// 그림 파일을 종이 위로 끌어다 놓기
+$('paper-wrap').addEventListener('dragover', (e) => {
+  if ([...(e.dataTransfer?.types || [])].includes('Files')) e.preventDefault();
+});
+$('paper-wrap').addEventListener('drop', (e) => {
+  const files = [...(e.dataTransfer?.files || [])].filter((f) => f.type.startsWith('image/'));
+  if (!files.length) return;
+  e.preventDefault();
+  const box = paper.getBoundingClientRect();
+  files.forEach((f, i) => addImageFile(f, [e.clientX - box.left + i * 24, e.clientY - box.top + i * 24]));
+});
+$('add-image').onclick = () => $('image-file').click();
+$('image-file').onchange = (e) => {
+  for (const f of e.target.files) addImageFile(f);
+  e.target.value = '';
+};
+
 // ------------------------------------------------------------------ 고르기, 끌어 옮기기
 const round1 = (v) => Math.round(v * 10) / 10;
 
 function clearSel() {
   state.sel.lines.clear();
   state.sel.strokes.clear();
+  state.sel.images.clear();
+}
+
+/** (x, y)에 있는 그림의 id(겹치면 나중에 넣은 것). 없으면 null. */
+function hitImage(x, y) {
+  let hit = null;
+  for (const [id, im] of state.images.get(state.current) || []) if (x >= im.x && x <= im.x + im.w && y >= im.y && y <= im.y + im.h) hit = id;
+  return hit;
+}
+
+/** 그림 하나만 골랐을 때 그 그림(크기를 바꿀 수 있는 상태). 아니면 null. */
+function soleImage() {
+  if (state.sel.images.size !== 1 || state.sel.lines.size || state.sel.strokes.size) return null;
+  const id = [...state.sel.images][0];
+  const im = state.images.get(state.current)?.get(id);
+  return im ? [id, im] : null;
 }
 
 /** (x, y)에 있는 키보드 줄의 번호. 없으면 null. */
@@ -897,6 +1066,10 @@ function selBounds() {
   }
   for (const box of $('typed').children) {
     if (state.sel.lines.has(Number(box.dataset.row))) grow(box.offsetLeft, box.offsetTop, box.offsetLeft + box.offsetWidth, box.offsetTop + box.offsetHeight);
+  }
+  for (const id of state.sel.images) {
+    const im = state.drag?.kind === 'resize' && state.drag.id === id ? state.drag.now : state.images.get(state.current)?.get(id);
+    if (im) grow(im.x, im.y, im.x + im.w, im.y + im.h);
   }
   return x0 === Infinity ? null : { x0, y0, x1, y1 };
 }
@@ -934,6 +1107,7 @@ function renderSel() {
   const b = d?.kind === 'marquee' ? { x0: Math.min(d.x0, d.x1), y0: Math.min(d.y0, d.y1), x1: Math.max(d.x0, d.x1), y1: Math.max(d.y0, d.y1) } : selBounds();
   frame.hidden = !b || state.tool !== 'select' && d?.kind !== 'move';
   frame.dataset.kind = d?.kind === 'marquee' ? 'marquee' : 'sel';
+  frame.dataset.resize = String(!!soleImage() && d?.kind !== 'move' && d?.kind !== 'marquee'); // 모서리 손잡이를 보일지
   if (b) {
     const pad = d?.kind === 'marquee' ? 0 : 5;
     frame.style.left = b.x0 - pad + (d?.kind === 'move' ? dx : 0) + 'px';
@@ -957,8 +1131,14 @@ function finishDrag() {
       for (const [id, s] of state.strokes.get(state.current) || []) {
         if (s.p.some((p) => p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1)) state.sel.strokes.add(id);
       }
+      for (const [id, im] of state.images.get(state.current) || []) {
+        if (im.x < x1 && im.x + im.w > x0 && im.y < y1 && im.y + im.h > y0) state.sel.images.add(id);
+      }
     }
     state.drag = null;
+  } else if (d.kind === 'resize') {
+    state.drag = null;
+    if (d.now !== d.from) putImages(state.current, [[d.id, d.from, d.now]]);
   } else {
     const [dx, dy] = dragDelta();
     state.drag = null;
@@ -1013,7 +1193,18 @@ function moveSelection(dx, dy, remove = false) {
   }
   for (const [row] of edit.lb) if (!nextLines.has(row)) enqueue({ kind: 'line', id: `${noteId}:${row}`, noteId, deleted: true });
   for (const [row, data] of edit.la) enqueue({ kind: 'line', id: `${noteId}:${row}`, noteId, data });
-  if (!edit.removed.length && !edit.lb.length) return;
+  // 그림: id는 그대로 두고 자리만 바꾼다(지우면 "지웠다"를 보낸다)
+  const imgs = bucket(state.images, noteId);
+  edit.im = [];
+  for (const id of state.sel.images) {
+    const old = imgs.get(id);
+    if (!old) continue;
+    const next = remove ? null : { ...old, x: round1(old.x + dx), y: round1(old.y + dy) };
+    applyImage(noteId, id, next);
+    edit.im.push([id, old, next]);
+  }
+  if (remove) state.sel.images.clear();
+  if (!edit.removed.length && !edit.lb.length && !edit.im.length) return;
   state.sel.strokes = nextStrokes;
   state.sel.lines = nextLines;
   remember(edit);
@@ -1054,6 +1245,8 @@ function stepHistory(back) {
     map.set(id, data);
     enqueue({ kind: 'stroke', id, noteId: edit.noteId, data });
   }
+  // 그림을 넣거나 옮기거나 지운 것도 같이 되돌린다
+  for (const [id, before, after] of edit.im || []) applyImage(edit.noteId, id, back ? before : after);
   if (edit.lb) {
     // 옮기거나 지운 글 줄도 같이 되돌린다
     const lines = bucket(state.lines, edit.noteId);
@@ -1886,7 +2079,7 @@ window.addEventListener('keydown', (e) => {
   if (e.altKey) return;
   // 글자키. e.code로 본다: 한글 자판 상태여도 같은 자리의 키가 통하게
   // 고른 것이 있으면 Delete로 지우고, Esc로 고르기를 푼다
-  if (state.tool === 'select' && (state.sel.lines.size || state.sel.strokes.size)) {
+  if (state.tool === 'select' && (state.sel.lines.size || state.sel.strokes.size || state.sel.images.size)) {
     if (e.key === 'Delete' || e.key === 'Backspace') return void (e.preventDefault(), moveSelection(0, 0, true), renderSel());
     if (e.key === 'Escape') return void (clearSel(), renderSel());
   }

@@ -175,6 +175,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     _note = widget.note;
     // 동기화에게 "이 노트가 화면에 열려 있다"고 알린다. 웹이나 다른 기기에서 고치면 이 화면의 노트에 바로 반영된다
     SyncService.instance.attach(_note, _onRemoteChange);
+    _loadImages();
     SyncService.instance.peers.addListener(_onPeers);
     SyncService.instance.sharesRevision.addListener(_onPeers);
     _docView = widget.startInTextView;
@@ -278,8 +279,23 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     if (left && mounted) Navigator.of(context).pop();
   }
 
+  // 노트에 붙은 그림(웹에서 붙여넣은 것). 앱은 보여 주기만 한다
+  List<NoteImage> _images = <NoteImage>[];
+  int _imagesSeen = -1;
+
+  Future<void> _loadImages() async {
+    _imagesSeen = SyncService.instance.imageVersion(_note.uid);
+    try {
+      final list = await _db.imagesOf(_note.uid);
+      if (mounted) setState(() => _images = list);
+    } catch (e) {
+      debugPrint('그림 읽기 실패: $e');
+    }
+  }
+
   void _onRemoteChange() {
     if (!mounted || _closing) return;
+    if (SyncService.instance.imageVersion(_note.uid) != _imagesSeen) _loadImages();
     // 주인이 나를 내보냈거나 공유를 끝냈다: 알리고 닫는다(닫히면 이 기기에서 치워진다)
     if (SyncService.instance.isOrphaned(_note.uid)) {
       _closing = true;
@@ -311,6 +327,9 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     var bottom = 0.0;
     for (final s in _note.strokes) {
       if (s.points.isNotEmpty && s.maxY > bottom) bottom = s.maxY;
+    }
+    for (final im in _images) {
+      if (im.y + im.h > bottom) bottom = im.y + im.h;
     }
     var last = (bottom / _note.rowHeight).ceil();
     for (final e in _note.lines.entries) {
@@ -2005,6 +2024,27 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                                       onScrollXBy: _scrollXBy,
                                       onPinch: _onPinch,
                                       onStylusSeen: _onStylusSeen,
+                                      // 붙인 그림: 종이 위, 필기 아래. 눌러도 필기를 막지 않는다
+                                      underlay: [
+                                        for (final im in _images)
+                                          if (im.bytes.isNotEmpty)
+                                            Positioned(
+                                              key: ValueKey<String>('img-${im.id}'),
+                                              left: im.x,
+                                              top: im.y,
+                                              width: im.w,
+                                              height: im.h,
+                                              child: IgnorePointer(
+                                                child: Image.memory(
+                                                  im.bytes,
+                                                  fit: BoxFit.fill,
+                                                  gaplessPlayback: true,
+                                                  filterQuality: FilterQuality.medium,
+                                                  errorBuilder: (BuildContext c, Object e, StackTrace? st) => SizedBox.shrink(),
+                                                ),
+                                              ),
+                                            ),
+                                      ],
                                     ),
                                   ),
                                   ..._buildTypedLayer(pageWidth),

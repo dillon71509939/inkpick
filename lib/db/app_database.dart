@@ -15,7 +15,7 @@ class AppDatabase {
     final dir = await getDatabasesPath();
     final opened = await openDatabase(
       '$dir/inkpick_v2.db',
-      version: 6,
+      version: 7,
       onUpgrade: (Database d, int oldVersion, int newVersion) async {
         // 1 → 2 (v1.0): 정리 문서, 일정 완료 표시, 일정이 나온 줄 번호
         if (oldVersion < 2) {
@@ -54,6 +54,10 @@ class AppDatabase {
         // 5 → 6 (v1.8): 노트마다 종이 모양(줄/모눈/무지)
         if (oldVersion < 6) {
           await d.execute("ALTER TABLE note ADD COLUMN paper TEXT NOT NULL DEFAULT 'lined'");
+        }
+        // 6 → 7 (v1.10): 노트에 붙인 그림
+        if (oldVersion < 7) {
+          await d.execute(_createImages);
         }
       },
       onCreate: (Database d, int version) async {
@@ -113,6 +117,7 @@ class AppDatabase {
             accepted INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL)''');
         await d.execute(_createShadow);
+        await d.execute(_createImages);
       },
     );
     _db = opened;
@@ -127,6 +132,57 @@ class AppDatabase {
       note_uid TEXT,
       hash TEXT NOT NULL,
       PRIMARY KEY (kind, id))''';
+
+  /// 노트에 붙인 그림. 그림 데이터가 커서 노트 표와 따로 둔다(한 줄이 너무 크면 안드로이드가 읽지 못한다).
+  /// 지금은 서버에서 받아 보여 주기만 한다(앱에서 그림을 넣거나 고치지 않는다).
+  static const String _createImages = '''
+    CREATE TABLE IF NOT EXISTS note_image (
+      id TEXT PRIMARY KEY,
+      note_uid TEXT NOT NULL,
+      x REAL NOT NULL,
+      y REAL NOT NULL,
+      w REAL NOT NULL,
+      h REAL NOT NULL,
+      src TEXT NOT NULL)''';
+
+  /// [noteUid] 노트에 붙은 그림들
+  Future<List<NoteImage>> imagesOf(String noteUid) async {
+    final d = await db;
+    final out = <NoteImage>[];
+    // 한 번에 하나씩 읽는다: 그림 여러 개를 한 번에 읽으면 읽기 창(2MB)을 넘을 수 있다
+    final ids = await d.query('note_image', columns: ['id'], where: 'note_uid = ?', whereArgs: [noteUid], orderBy: 'rowid');
+    for (final row in ids) {
+      final r = await d.query('note_image', where: 'id = ?', whereArgs: [row['id']]);
+      if (r.isEmpty) continue;
+      final m = r.first;
+      out.add(NoteImage(
+        id: m['id'] as String,
+        x: (m['x'] as num).toDouble(),
+        y: (m['y'] as num).toDouble(),
+        w: (m['w'] as num).toDouble(),
+        h: (m['h'] as num).toDouble(),
+        src: m['src'] as String,
+      ));
+    }
+    return out;
+  }
+
+  /// 서버에서 받은 그림을 넣거나 고친다.
+  Future<void> putImage(String noteUid, NoteImage im) async {
+    final d = await db;
+    await d.insert(
+      'note_image',
+      {'id': im.id, 'note_uid': noteUid, 'x': im.x, 'y': im.y, 'w': im.w, 'h': im.h, 'src': im.src},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// 그림 하나([id]) 또는 한 노트의 그림 전부([noteUid])를 지운다.
+  Future<void> deleteImages({String? id, String? noteUid}) async {
+    final d = await db;
+    if (id != null) await d.delete('note_image', where: 'id = ?', whereArgs: [id]);
+    if (noteUid != null) await d.delete('note_image', where: 'note_uid = ?', whereArgs: [noteUid]);
+  }
 
   /// DB가 바뀔 때 불린다(동기화가 "올릴 것이 생겼다"를 알게 하는 통로). 동기화 자신이 쓸 때는 부르지 않는다.
   void Function()? onLocalChange;

@@ -819,7 +819,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           ListTile(
             leading: Icon(Icons.info_outline),
-            title: Text('잉크픽 1.9.4'),
+            title: Text('잉크픽 1.10.0'),
             subtitle: Text('필기 인식: Google ML Kit(기기 안에서 처리)\nAI 교정·일정 찾기·문서 정리: Google Gemini API\n노트와 일정은 이 기기에만 저장됩니다'),
             isThreeLine: true,
           ),

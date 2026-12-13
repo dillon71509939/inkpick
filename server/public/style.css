@@ -352,3 +352,5 @@ dialog .error:empty { display: none; }
 #sel-frame { position: absolute; pointer-events: none; border: 1.5px dashed #1f3864; border-radius: 6px; }
 #sel-frame[data-kind="marquee"] { background: rgba(255, 210, 63, .18); border-radius: 2px; }
 .md-n { margin-right: .45em; color: #4b566b; font-variant-numeric: tabular-nums; font-weight: 600; }
+#sel-frame[data-resize="true"]::after { content: ""; position: absolute; right: -7px; bottom: -7px; width: 14px; height: 14px; border-radius: 4px; background: #1f3864; border: 2px solid #fff; }
+#note[data-readonly="true"] #add-image { display: none; }

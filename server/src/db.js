@@ -7,7 +7,10 @@
 import { DatabaseSync } from 'node:sqlite';
 
 /** 받을 수 있는 레코드 종류 */
-export const KINDS = new Set(['note', 'stroke', 'line', 'folder', 'event', 'slot']);
+export const KINDS = new Set(['note', 'stroke', 'line', 'image', 'folder', 'event', 'slot']);
+
+/** 한 번의 받기 응답에 담을 레코드 내용의 최대 크기(그림이 많아도 응답이 지나치게 커지지 않게). */
+export const MAX_PULL_BYTES = 6 * 1024 * 1024;
 
 /** 한 노트를 같이 쓸 수 있는 사람 수(주인 제외) */
 export const MAX_MEMBERS = 20;
@@ -151,6 +154,13 @@ export class Store {
       since: db.prepare(`
         SELECT r.* FROM record r
         WHERE r.seq > ?2 AND (r.owner_id = ?1 OR EXISTS (
+          SELECT 1 FROM member m WHERE m.email = ?3 AND m.accepted = 1 AND m.owner_id = r.owner_id
+            AND ((r.kind = 'note' AND r.id = m.note_id) OR r.note_id = m.note_id)))
+        ORDER BY r.seq LIMIT ?4`),
+      // 그림을 모르는 예전 앱에게는 그림 레코드를 주지 않는다
+      sinceNoImage: db.prepare(`
+        SELECT r.* FROM record r
+        WHERE r.seq > ?2 AND r.kind != 'image' AND (r.owner_id = ?1 OR EXISTS (
           SELECT 1 FROM member m WHERE m.email = ?3 AND m.accepted = 1 AND m.owner_id = r.owner_id
             AND ((r.kind = 'note' AND r.id = m.note_id) OR r.note_id = m.note_id)))
         ORDER BY r.seq LIMIT ?4`),
@@ -474,10 +484,15 @@ export class Store {
   }
 
   /** [since]번 뒤에 바뀐 레코드를 번호 순서로. 지워진 것도 "지워졌다"는 표시로 온다. */
-  pull(ownerId, since, limit = 500) {
-    const rows = this.q.since.all(ownerId, since, this.emailOf(ownerId), limit + 1);
-    const more = rows.length > limit;
-    const records = rows.slice(0, limit).map((r) => ({
+  pull(ownerId, since, limit = 500, { images = false } = {}) {
+    let rows = (images ? this.q.since : this.q.sinceNoImage).all(ownerId, since, this.emailOf(ownerId), limit + 1);
+    let more = rows.length > limit;
+    rows = rows.slice(0, limit);
+    // 내용이 너무 크면 앞에서부터 담을 수 있는 만큼만 주고 "더 있다"고 알린다
+    let bytes = 0;
+    const fit = rows.findIndex((r, i) => (bytes += r.data.length) > MAX_PULL_BYTES && i > 0);
+    if (fit > 0) (rows = rows.slice(0, fit)), (more = true);
+    const records = rows.map((r) => ({
       kind: r.kind,
       id: r.id,
       noteId: r.note_id,

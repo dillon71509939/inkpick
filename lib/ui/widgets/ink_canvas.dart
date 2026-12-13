@@ -69,6 +69,9 @@ class InkCanvas extends StatefulWidget {
   /// 두 손가락을 벌리거나 오므릴 때: (배율 변화, 두 손가락의 가운데(화면 좌표), 가운데가 움직인 거리)
   final void Function(double factor, Offset focal, Offset pan)? onPinch;
 
+  /// 종이 바로 위, 필기 아래에 놓을 것들(붙인 그림). Stack의 자식으로 들어가므로 Positioned로 자리를 준다.
+  final List<Widget> underlay;
+
   const InkCanvas({
     super.key,
     required this.strokes,
@@ -89,6 +92,7 @@ class InkCanvas extends StatefulWidget {
     required this.onStylusSeen,
     this.onPinch,
     this.onScrollXBy,
+    this.underlay = const <Widget>[],
   });
 
   @override
@@ -277,6 +281,7 @@ class _InkCanvasState extends State<InkCanvas> {
               activeBottom: widget.activeBottom,
             ),
           ),
+          ...widget.underlay,
           RepaintBoundary(
             child: CustomPaint(
               isComplex: true,

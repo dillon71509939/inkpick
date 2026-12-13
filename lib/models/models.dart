@@ -1,5 +1,6 @@
 // 잉크픽 데이터 모델. 순수 Dart(Flutter 의존 없음)라서 파서·테스트에서 그대로 쓴다.
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:math';
 
 final Random _random = Random.secure();
@@ -30,6 +31,39 @@ class InkPoint {
   final double y;
   final int t;
   const InkPoint(this.x, this.y, this.t);
+}
+
+/// 노트에 붙인 그림 하나(웹에서 붙여넣은 화면 캡처 등). 종이 위의 자리와 크기, 그림 데이터를 가진다.
+class NoteImage {
+  final String id;
+  final double x;
+  final double y;
+  final double w;
+  final double h;
+
+  /// `data:image/jpeg;base64,…` 꼴의 그림 데이터
+  final String src;
+
+  NoteImage({required this.id, required this.x, required this.y, required this.w, required this.h, required this.src});
+
+  /// 서버에서 받은 레코드로 만든다. 그림이 아니거나 모양이 잘못됐으면 null.
+  static NoteImage? fromData(String id, Map<String, dynamic> d) {
+    final x = d['x'], y = d['y'], w = d['w'], h = d['h'], src = d['src'];
+    if (x is! num || y is! num || w is! num || h is! num || src is! String) return null;
+    if (w <= 0 || h <= 0 || !RegExp(r'^data:image/(png|jpeg|webp);base64,').hasMatch(src)) return null;
+    return NoteImage(id: id, x: x.toDouble(), y: y.toDouble(), w: w.toDouble(), h: h.toDouble(), src: src);
+  }
+
+  /// 화면에 그릴 때 쓰는 그림 바이트. 처음 물어볼 때 한 번만 푼다. 풀 수 없으면 빈 목록.
+  late final Uint8List bytes = _decode();
+
+  Uint8List _decode() {
+    try {
+      return base64Decode(src.substring(src.indexOf(',') + 1));
+    } catch (_) {
+      return Uint8List(0);
+    }
+  }
 }
 
 /// 펜이 닿았다 떨어질 때까지의 한 획.

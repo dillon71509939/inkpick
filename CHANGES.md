@@ -1,3 +1,16 @@
+# v1.9.4 → v1.10.0 변경 내용 (2026-12-13): 그림 붙여넣기
+
+| 항목 | 내용 | 파일 |
+|---|---|---|
+| 웹: 그림 붙여넣기 | 복사한 그림(화면 캡처)을 `Ctrl+V`로 노트에 붙인다. 그림 파일을 종이 위로 끌어다 놓거나 도구 줄의 그림 단추로도 넣는다. 붙인 그림은 바로 골라진 상태가 되어 끌어서 옮기고, 오른쪽 아래 모서리를 끌어 크기를 바꾼다(비율 유지). Delete로 지우고 Ctrl+Z로 되돌린다. 그림은 종이 위, 필기 아래에 놓여서 그 위에 쓸 수 있다 | `server/public/app.js` (`addImageFile`, `putImages`, `hitImage`), `index.html`, `style.css` |
+| 그림 크기 | 큰 그림은 가로세로 1600px까지 줄이고 JPEG로 바꿔 올린다. 그래도 크면 더 줄인다(그림 하나 약 250KB 이하). 서버의 사용자별 용량 한도에 포함된다 | `server/public/app.js` |
+| 서버: 그림 레코드 | 레코드 종류에 `image`를 더했다(자리·크기·그림 데이터). PNG·JPEG·WebP만 받고 SVG나 주소는 받지 않는다. 공유 권한은 획과 같다(편집 권한이면 넣고 지울 수 있고, 보기 권한이면 못 한다). 한 번의 받기 응답은 6MB까지만 담고 나머지는 이어서 준다 | `server/src/db.js`, `server/src/app.js` |
+| 서버: 예전 앱 보호 | 그림을 모르는 예전 앱은 "기기에 없는 레코드 = 지운 것"으로 보고 그림을 지울 수 있다. 그래서 그림을 다룰 줄 안다고 밝힌(`caps=image`) 쪽에만 그림을 주고, 그렇지 않은 쪽이 보낸 그림 레코드는 받지 않는다 | `server/src/app.js`, `server/test/server.test.js` |
+| 앱: 그림 표시 | 웹에서 붙인 그림을 받아 같은 자리에 보여 준다(종이 위, 필기 아래). 앱에서는 그림을 넣거나 옮기지 않는다. 그림은 노트 표와 따로 저장한다(DB 7) | `lib/models/models.dart` (`NoteImage`), `lib/db/app_database.dart`, `lib/services/sync_service.dart`, `lib/ui/widgets/ink_canvas.dart`, `lib/ui/note_editor_page.dart` |
+| 처리방침 | 서버에 두는 노트 내용에 "웹에서 붙여 넣은 그림"을 더했다 | `server/public/privacy.html` |
+
+---
+
 # v1.9.3 → v1.9.4 변경 내용 (2026-12-13)
 
 | 항목 | 문제 | 고친 것 | 파일 |

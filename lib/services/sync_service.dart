@@ -289,6 +289,10 @@ class SyncService {
   }
 
   // ------------------------------------------------------------ 필기 화면과의 약속
+  /// 노트의 그림이 바뀐 횟수. 필기 화면이 "그림을 다시 읽어야 하나"를 이것으로 안다.
+  final Map<String, int> _imageVersion = <String, int>{};
+  int imageVersion(String noteUid) => _imageVersion[noteUid] ?? 0;
+
   void attach(Note note, void Function() onChange) {
     _open[note.uid] = (note: note, onChange: onChange);
     _setPresence(note.uid);
@@ -623,7 +627,7 @@ class SyncService {
 
     // ---- 2) 받기
     while (true) {
-      final res = await _request('GET', '/api/sync?since=$_since&limit=1000');
+      final res = await _request('GET', '/api/sync?since=$_since&limit=1000&caps=image');
       final records = <SyncRecord>[
         for (final j in (res['records'] as List? ?? const <Object?>[])) SyncRecord.fromJson(Map<String, dynamic>.from(j as Map))
       ];
@@ -639,7 +643,30 @@ class SyncService {
   }
 
   /// 서버에서 받은 레코드들을 DB(와 열려 있는 노트)에 반영한다.
-  Future<void> _apply(List<SyncRecord> records) async {
+  Future<void> _apply(List<SyncRecord> all) async {
+    if (all.isEmpty) return;
+    // ---- 그림은 따로 받는다: 보여 주기만 하고 이 기기에서 고치지 않으므로, "올릴 것"을 가리는 그림자에는 적지 않는다
+    // (그림자에 적으면 "기기에 없는 레코드 = 지운 것"으로 보고 서버의 그림을 지워 버린다)
+    final imageNotes = <String>{};
+    for (final r in all) {
+      if (r.kind != 'image') continue;
+      final uid = r.noteId;
+      if (r.deleted) {
+        await _db.deleteImages(id: r.id);
+      } else {
+        final im = NoteImage.fromData(r.id, r.data);
+        if (im != null && uid != null) await _db.putImage(uid, im);
+      }
+      if (uid != null) imageNotes.add(uid);
+    }
+    for (final uid in imageNotes) {
+      _imageVersion[uid] = (_imageVersion[uid] ?? 0) + 1;
+      _open[uid]?.onChange(); // 열려 있는 필기 화면이 그림을 다시 읽게 한다
+    }
+    final records = [
+      for (final r in all)
+        if (r.kind != 'image') r
+    ];
     if (records.isEmpty) return;
     var dirty = false; // DB가 실제로 바뀌었는가
     final shadow = await _db.shadow();
@@ -711,6 +738,7 @@ class SyncService {
       if (entry.value.any((SyncRecord r) => r.kind == 'note' && r.deleted)) {
         final id = existing?.id;
         if (id != null && open == null) await _db.deleteFromSync(noteId: id);
+        await _db.deleteImages(noteUid: uid);
         dirty = dirty || id != null;
         for (final e in shadow.entries) {
           if (e.key == 'note/$uid' || e.value.noteUid == uid) remove.add(e.key);

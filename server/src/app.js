@@ -100,6 +100,14 @@ export function validateRecords(records) {
       throw new HttpError(400, 'data는 객체여야 합니다.');
     }
     if (JSON.stringify(r.data ?? {}).length > MAX_RECORD_BYTES) throw new HttpError(413, '레코드 하나가 너무 큽니다.');
+    if (r.kind === 'image' && !r.deleted) {
+      // 그림은 종이 위의 자리와 크기, 그리고 그림 자체(PNG·JPEG·WebP)만 받는다. SVG처럼 코드가 들어갈 수 있는 형식은 받지 않는다
+      const d = r.data ?? {};
+      const box = [d.x, d.y, d.w, d.h].every((v) => typeof v === 'number' && Number.isFinite(v)) && d.w > 0 && d.h > 0 && d.w <= 8000 && d.h <= 8000;
+      if (!r.noteId || !box || typeof d.src !== 'string' || !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(d.src)) {
+        throw new HttpError(400, '그림 레코드가 잘못됐습니다.');
+      }
+    }
     if (r.base != null && (typeof r.base !== 'string' || r.base.length > MAX_RECORD_BYTES)) {
       throw new HttpError(400, 'base가 잘못됐습니다.');
     }
@@ -316,12 +324,17 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       const user = await requireUser(req);
       const since = Math.max(0, Number.parseInt(url.searchParams.get('since') ?? '0', 10) || 0);
       const limit = Math.min(2000, Math.max(1, Number.parseInt(url.searchParams.get('limit') ?? '500', 10) || 500));
-      return send(res, 200, store.pull(user.id, since, limit));
+      // caps=image: 그림을 다룰 줄 아는 앱·웹이라는 표시. 없으면 그림 레코드는 주지 않는다
+      const images = (url.searchParams.get('caps') ?? '').split(',').includes('image');
+      return send(res, 200, store.pull(user.id, since, limit, { images }));
     }
 
     if (route === 'POST /api/sync') {
       const user = await requireUser(req);
       const body = await readJson(req);
+      // 그림을 모르는 예전 앱이 보낸 그림 레코드(주로 "지웠다")는 받지 않는다: 모르는 것을 없는 것으로 착각해 지우는 일을 막는다
+      const knowsImages = Array.isArray(body.caps) && body.caps.includes('image');
+      if (Array.isArray(body.records) && !knowsImages) body.records = body.records.filter((r) => r?.kind !== 'image');
       validateRecords(body.records);
       const device = String(body.device ?? '').slice(0, 60);
 
@@ -334,7 +347,7 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       // (공유를 모르는 예전 앱에서 공유받은 노트를 지우면 주인의 내용이 지워질 수 있어서 막는다)
       const wiping = new Set(body.records.filter((r) => r.kind === 'note' && r.deleted).map((r) => r.id));
       for (const r of body.records) {
-        const noteId = r.kind === 'note' ? r.id : r.kind === 'stroke' || r.kind === 'line' ? (r.noteId ?? null) : null;
+        const noteId = r.kind === 'note' ? r.id : r.kind === 'stroke' || r.kind === 'line' || r.kind === 'image' ? (r.noteId ?? null) : null;
         let ownerId = user.id;
         let record = r;
         if (noteId) {

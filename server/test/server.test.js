@@ -676,3 +676,49 @@ test('구글이 확인하지 않은 이메일은 받지 않는다', async () => 
   // 다른 서비스용으로 발급된 토큰은 받지 않는다
   await assert.rejects(async () => auth.verifyGoogle(await token({ email: 'a@example.com', email_verified: true }, 'someone-else')));
 });
+
+test('그림: 붙여 넣은 그림이 저장되고, 그림을 모르는 예전 앱은 받지도 지우지도 못한다', async () => {
+  const s = await start(path.join(mkdtempSync(path.join(tmpdir(), 'ink-')), 'a.db'));
+  try {
+    const token = await login(s.base, 'dillon');
+    const src = 'data:image/png;base64,' + Buffer.from('not-a-real-picture-but-shaped-like-one').toString('base64');
+    const image = (id, extra = {}) => ({ kind: 'image', id, noteId: 'n1', data: { x: 40, y: 120, w: 320, h: 180, src, ...extra } });
+    const web = { device: 'web', caps: ['image'] };
+    await call(s.base, 'POST', '/api/sync', { token, body: { ...web, records: [{ kind: 'note', id: 'n1', data: { title: '그림 노트' } }, image('i1')] } });
+
+    // 그림을 아는 쪽은 받는다
+    const full = await call(s.base, 'GET', '/api/sync?since=0&caps=image', { token });
+    assert.deepEqual(full.json.records.map((r) => r.kind), ['note', 'image']);
+    assert.equal(full.json.records[1].data.src, src);
+    // 예전 앱(caps 없음)은 그림을 받지 않는다
+    const old = await call(s.base, 'GET', '/api/sync?since=0', { token });
+    assert.deepEqual(old.json.records.map((r) => r.kind), ['note']);
+    // 예전 앱이 "그림을 지웠다"고 보내도 받지 않는다
+    await call(s.base, 'POST', '/api/sync', { token, body: { device: 'old-app', records: [{ kind: 'image', id: 'i1', noteId: 'n1', deleted: true }] } });
+    const still = await call(s.base, 'GET', '/api/sync?since=0&caps=image', { token });
+    assert.equal(still.json.records.filter((r) => r.kind === 'image' && !r.deleted).length, 1);
+    // 옮기기(같은 id로 다시 보냄)와 지우기는 그림을 아는 쪽이 한다
+    await call(s.base, 'POST', '/api/sync', { token, body: { ...web, records: [image('i1', { x: 200 })] } });
+    assert.equal((await call(s.base, 'GET', '/api/sync?since=0&caps=image', { token })).json.records.find((r) => r.kind === 'image').data.x, 200);
+    await call(s.base, 'POST', '/api/sync', { token, body: { ...web, records: [{ kind: 'image', id: 'i1', noteId: 'n1', deleted: true }] } });
+    assert.equal((await call(s.base, 'GET', '/api/sync?since=0&caps=image', { token })).json.records.find((r) => r.kind === 'image').deleted, true);
+
+    // 그림이 아닌 것은 받지 않는다: SVG, 주소, 크기 없음
+    const bad = [
+      image('b1', { src: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' }),
+      image('b2', { src: 'https://example.com/a.png' }),
+      image('b3', { w: 0 }),
+      { kind: 'image', id: 'b4', data: { x: 0, y: 0, w: 10, h: 10, src } }, // 어느 노트의 것인지 없음
+    ];
+    for (const r of bad) assert.equal((await call(s.base, 'POST', '/api/sync', { token, body: { ...web, records: [r] } })).status, 400);
+
+    // 공유받은 사람: 편집 권한이면 그림을 넣을 수 있고, 보기 권한이면 못 넣는다
+    const guest = await login(s.base, 'taesin');
+    const link = (await call(s.base, 'POST', '/api/notes/n1/share', { token, body: { on: true, role: 'view' } })).json.link;
+    assert.equal((await call(s.base, 'POST', '/api/join', { token: guest, body: { token: link.token } })).status, 200);
+    const refused = await call(s.base, 'POST', '/api/sync', { token: guest, body: { ...web, records: [image('g1')] } });
+    assert.equal(refused.json.refused?.length, 1);
+  } finally {
+    await s.stop();
+  }
+});
