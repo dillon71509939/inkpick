@@ -2190,7 +2190,7 @@ window.addEventListener('keydown', (e) => {
     // 종이만 키우고 줄인다(브라우저가 화면 전체를 키우는 것을 대신한다)
     if (state.current && ['=', '+', '-', '_', '0'].includes(e.key)) {
       e.preventDefault();
-      return void (e.key === '0' ? setZoom(1) : setZoom(state.zoom * (e.key === '-' || e.key === '_' ? 1 / 1.25 : 1.25)));
+      return void zoomTo(e.key === '0' ? 1 : (zoomGoal?.z ?? rawZoom) * (e.key === '-' || e.key === '_' ? 1 / 1.25 : 1.25));
     }
     if (key !== 'z') return;
     e.preventDefault();
@@ -2297,11 +2297,33 @@ window.addEventListener('resize', drawPaper);
 
 // ------------------------------------------------------------------ 종이 확대·축소
 const ZOOM_MIN = 0.25, ZOOM_MAX = 4;
+let rawZoom = 1; // 맞춤(100%에 붙이기)을 하기 전의 배율
+let zoomGoal = null; // 부드럽게 다가가는 중인 목표 배율과 기준 자리
+/** 목표 배율까지 여러 장면에 걸쳐 부드럽게 바꾼다(휠, 단추, 단축키). */
+function zoomTo(goal, at) {
+  goal = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, goal));
+  const running = zoomGoal != null;
+  zoomGoal = { z: goal, at };
+  if (running) return;
+  const step = () => {
+    if (!zoomGoal) return;
+    const left = Math.log(zoomGoal.z / rawZoom);
+    if (Math.abs(left) < 0.004 || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setZoom(zoomGoal.z, zoomGoal.at);
+      zoomGoal = null;
+      return;
+    }
+    setZoom(rawZoom * Math.exp(left * 0.3), zoomGoal.at);
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
 /** 배율을 바꾼다. [at]은 화면 좌표로, 그 자리에 있던 종이의 점이 바꾼 뒤에도 그 자리에 있게 스크롤을 맞춘다(없으면 보이는 곳의 가운데). */
 function setZoom(next, at) {
   const wrap = $('paper-wrap');
-  let z = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, next));
-  if (Math.abs(z - 1) < 0.04) z = 1; // 거의 원래 크기면 딱 맞춘다
+  rawZoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, next));
+  // 거의 원래 크기면 딱 맞춘다. 조금씩 바꾸는 값은 rawZoom에 따로 쌓으므로 100%에 붙어서 안 떨어지는 일은 없다
+  const z = Math.abs(rawZoom - 1) < 0.025 ? 1 : rawZoom;
   const old = state.zoom;
   if (z === old) return;
   const box = wrap.getBoundingClientRect();
@@ -2349,13 +2371,22 @@ $('paper-wrap').addEventListener(
   (e) => {
     if (!e.ctrlKey && !e.metaKey) return void growToward(e.shiftKey ? e.deltaY : e.deltaX, e.shiftKey ? 0 : e.deltaY); // 그냥 휠은 평소처럼 스크롤. 끝이면 먼저 펼친다
     e.preventDefault();
-    setZoom(state.zoom * Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.01)), [e.clientX, e.clientY]);
+    const at = [e.clientX, e.clientY];
+    const d = e.deltaMode ? e.deltaY * 40 : e.deltaY;
+    if (Math.abs(d) >= 40 && Number.isInteger(d)) {
+      // 마우스 휠: 한 칸에 8%쯤, 부드럽게 다가간다
+      zoomTo((zoomGoal?.z ?? rawZoom) * Math.exp(-Math.sign(d) * 0.08 * Math.min(2, Math.abs(d) / 100)), at);
+    } else {
+      // 트랙패드 두 손가락: 손가락이 움직인 만큼 바로 따라간다
+      zoomGoal = null;
+      setZoom(rawZoom * Math.exp(-Math.max(-30, Math.min(30, d)) * 0.008), at);
+    }
   },
   { passive: false },
 );
-$('zoom-in').onclick = () => setZoom(state.zoom * 1.25);
-$('zoom-out').onclick = () => setZoom(state.zoom / 1.25);
-$('zoom-reset').onclick = () => setZoom(1);
+$('zoom-in').onclick = () => zoomTo((zoomGoal?.z ?? rawZoom) * 1.25);
+$('zoom-out').onclick = () => zoomTo((zoomGoal?.z ?? rawZoom) / 1.25);
+$('zoom-reset').onclick = () => zoomTo(1);
 // 터치 화면: 두 손가락으로 벌리고 오므린다
 {
   const touches = new Map();
@@ -2384,7 +2415,7 @@ $('zoom-reset').onclick = () => setZoom(1);
     growToward(last.cx - now.cx, last.cy - now.cy);
     wrap.scrollLeft -= now.cx - last.cx;
     wrap.scrollTop -= now.cy - last.cy;
-    if (last.d > 0) setZoom(state.zoom * (now.d / last.d), [now.cx, now.cy]);
+    if (last.d > 0) setZoom(rawZoom * (now.d / last.d), [now.cx, now.cy]);
     last = now;
   }, true);
   const end = (e) => {
