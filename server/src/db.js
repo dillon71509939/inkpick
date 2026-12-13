@@ -111,6 +111,8 @@ export function openDb(path, limits = {}) {
   };
   addColumn('user', 'valid_after', 'INTEGER NOT NULL DEFAULT 0'); // 이 시각(초)보다 먼저 만든 로그인 토큰은 받지 않는다
   addColumn('member', 'seen', 'INTEGER NOT NULL DEFAULT 0'); // 초대받은 사람이 노트를 실제로 열어 봤는가
+  // 초대를 수락했는가. 이메일 초대는 0으로 시작하고, 수락해야 노트가 보인다(이 열이 생기기 전의 사람들은 수락한 것으로 친다)
+  addColumn('member', 'accepted', 'INTEGER NOT NULL DEFAULT 1');
   return new Store(db, limits);
 }
 
@@ -149,13 +151,13 @@ export class Store {
       since: db.prepare(`
         SELECT r.* FROM record r
         WHERE r.seq > ?2 AND (r.owner_id = ?1 OR EXISTS (
-          SELECT 1 FROM member m WHERE m.email = ?3 AND m.owner_id = r.owner_id
+          SELECT 1 FROM member m WHERE m.email = ?3 AND m.accepted = 1 AND m.owner_id = r.owner_id
             AND ((r.kind = 'note' AND r.id = m.note_id) OR r.note_id = m.note_id)))
         ORDER BY r.seq LIMIT ?4`),
       latestShared: db.prepare(`
         SELECT COALESCE(MAX(r.seq), 0) AS latest FROM record r JOIN member m
           ON m.owner_id = r.owner_id AND ((r.kind = 'note' AND r.id = m.note_id) OR r.note_id = m.note_id)
-        WHERE m.email = ?`),
+        WHERE m.email = ? AND m.accepted = 1`),
       userByEmail: db.prepare("SELECT * FROM user WHERE LOWER(email) = ? AND email != '' ORDER BY id LIMIT 1"),
       share: db.prepare('SELECT * FROM share WHERE owner_id = ? AND note_id = ?'),
       shareByToken: db.prepare('SELECT * FROM share WHERE token = ?'),
@@ -164,10 +166,13 @@ export class Store {
         ON CONFLICT(owner_id, note_id) DO UPDATE SET token = excluded.token, link_on = excluded.link_on, link_role = excluded.link_role`),
       members: db.prepare('SELECT * FROM member WHERE owner_id = ? AND note_id = ? ORDER BY added_at'),
       member: db.prepare('SELECT * FROM member WHERE owner_id = ? AND note_id = ? AND email = ?'),
-      membershipsOf: db.prepare('SELECT * FROM member WHERE email = ? ORDER BY added_at'),
-      membershipFor: db.prepare('SELECT * FROM member WHERE email = ? AND note_id = ? ORDER BY added_at LIMIT 1'),
+      membershipsOf: db.prepare('SELECT * FROM member WHERE email = ? AND accepted = 1 ORDER BY added_at'),
+      membershipFor: db.prepare('SELECT * FROM member WHERE email = ? AND note_id = ? AND accepted = 1 ORDER BY added_at LIMIT 1'),
+      invitesOf: db.prepare('SELECT * FROM member WHERE email = ? AND accepted = 0 ORDER BY added_at'),
+      inviteFor: db.prepare('SELECT * FROM member WHERE email = ? AND note_id = ? AND accepted = 0 ORDER BY added_at LIMIT 1'),
+      accept: db.prepare('UPDATE member SET accepted = 1, seen = 1 WHERE owner_id = ? AND note_id = ? AND email = ?'),
       putMember: db.prepare(`
-        INSERT INTO member(owner_id, note_id, email, role, via, added_at, seen) VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO member(owner_id, note_id, email, role, via, added_at, seen, accepted) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(owner_id, note_id, email) DO UPDATE SET role = excluded.role`),
       dropMember: db.prepare('DELETE FROM member WHERE owner_id = ? AND note_id = ? AND email = ?'),
       sharedByMe: db.prepare(`
@@ -249,7 +254,7 @@ export class Store {
       // 그러지 않으면 아무 이메일이나 초대해 보고 "가입했는지, 이름이 무엇인지"를 알아낼 수 있다
       members: this.q.members.all(ownerId, noteId).map((m) => {
         const u = m.seen ? this.q.userByEmail.get(m.email) : null;
-        return { email: m.email, name: u?.name ?? '', role: m.role, via: m.via, joined: !!m.seen };
+        return { email: m.email, name: u?.name ?? '', role: m.role, via: m.via, joined: !!m.seen, pending: !m.accepted };
       }),
     };
   }
@@ -280,16 +285,48 @@ export class Store {
       if (!had && this.q.membershipCount.get(clean).n >= MAX_MEMBERSHIPS) {
         throw new Error('그 사람은 이미 너무 많은 노트를 공유받고 있습니다.');
       }
-      // 링크로 들어온 사람은 스스로 들어온 것이니 바로 "열어 봤다"로 친다
-      this.q.putMember.run(ownerId, noteId, clean, role === 'view' ? 'view' : 'edit', via, Date.now(), via === 'link' ? 1 : 0);
+      // 링크로 들어온 사람은 스스로 들어온 것이니 바로 수락한 것으로 친다.
+      // 이메일 초대는 받은 사람이 수락해야 노트가 보인다(원하지 않는 노트가 목록에 끼어들지 않게)
+      const self = via === 'link' ? 1 : 0;
+      if (had && !had.accepted && self) this.q.accept.run(ownerId, noteId, clean); // 초대받고 기다리던 사람이 링크로 들어왔다
+      this.q.putMember.run(ownerId, noteId, clean, role === 'view' ? 'view' : 'edit', via, Date.now(), self, self);
       if (!this.q.share.get(ownerId, noteId)) this.q.putShare.run(ownerId, noteId, '', 0, 'edit');
-      if (!had) this.resequence(ownerId, noteId);
+      if (self && (!had || !had.accepted)) this.resequence(ownerId, noteId);
       this.db.exec('COMMIT');
       return !had;
     } catch (e) {
       this.db.exec('ROLLBACK');
       throw e;
     }
+  }
+
+  /**
+   * 받은 초대를 수락한다. 이때부터 노트가 보이고 고칠 수 있다.
+   * 돌려주는 값: 수락한 초대의 { ownerId, noteId, role }, 그런 초대가 없으면 null.
+   */
+  acceptInvite(userId, noteId) {
+    const email = this.emailOf(userId);
+    const m = email ? this.q.inviteFor.get(email, noteId) : null;
+    if (!m) return null;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.q.accept.run(m.owner_id, noteId, email);
+      this.resequence(m.owner_id, noteId); // 예전 내용까지 받아 가도록 번호를 새로 매긴다
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    return { ownerId: m.owner_id, noteId, role: m.role };
+  }
+
+  /** 받은 초대를 거절한다(명단에서 빠진다). 돌려주는 값: 그 노트 주인의 번호, 그런 초대가 없으면 null. */
+  declineInvite(userId, noteId) {
+    const email = this.emailOf(userId);
+    const m = email ? this.q.inviteFor.get(email, noteId) : null;
+    if (!m) return null;
+    this.q.dropMember.run(m.owner_id, noteId, email);
+    return m.owner_id;
   }
 
   /** 초대받은 사람이 노트를 실제로 열어 봤다고 적는다(그때부터 주인에게 이름이 보인다). */
@@ -321,6 +358,7 @@ export class Store {
   audience(ownerId, noteId) {
     const ids = new Set([ownerId]);
     for (const m of this.q.members.all(ownerId, noteId)) {
+      if (!m.accepted) continue; // 아직 수락하지 않은 사람에게는 알리지 않는다
       const u = this.q.userByEmail.get(m.email);
       if (u) ids.add(u.id);
     }
@@ -331,6 +369,7 @@ export class Store {
    * 기기가 알아야 할 공유 상태 전체(작아서 매번 통째로 준다).
    *   withMe: 내가 공유받은 노트들 — 여기서 빠진 노트는 기기에서 치운다
    *   byMe:   내가 공유한 노트들 — 목록에 "공유 중" 표시
+   *   invites: 내가 받고 아직 답하지 않은 초대들 — 수락하기 전에는 노트 내용을 주지 않고 제목만 알려 준다
    */
   shares(userId) {
     const email = this.emailOf(userId);
@@ -344,7 +383,15 @@ export class Store {
       .all(userId)
       .filter((s) => s.members > 0 || s.link_on)
       .map((s) => ({ noteId: s.note_id, members: s.members, link: !!s.link_on }));
-    return { withMe, byMe };
+    const invites = !email
+      ? []
+      : this.q.invitesOf.all(email).flatMap((m) => {
+          const o = this.q.userById.get(m.owner_id);
+          const note = this.noteData(m.owner_id, m.note_id);
+          if (!note || !o) return []; // 그 사이 노트나 주인이 없어졌다
+          return [{ noteId: m.note_id, role: m.role, title: String(note.title ?? '').slice(0, 80), owner: { name: o.name ?? '', email: o.email ?? '' } }];
+        });
+    return { withMe, byMe, invites };
   }
 
   /** 이 사람이 지금 쓰고 있는 양(바이트에 가까운 글자 수). 기록이 없으면 한 번 세어서 적어 둔다. */

@@ -45,6 +45,7 @@ const state = {
   erasing: null, // 지우개를 한 번 대고 지운 획들(뗄 때 한 묶음으로 되돌리기에 넣는다)
   sharedWithMe: new Map(), // 노트 id → { role: 'edit' | 'view', owner: { name, email } }  (남이 나와 공유한 노트)
   sharedByMe: new Map(), // 노트 id → { members, link }  (내가 공유한 노트)
+  invites: [], // 받고 아직 답하지 않은 초대 { noteId, role, title, owner }
   lineBase: new Map(), // 줄 레코드 id → 서버가 마지막으로 알던 글(둘이 같은 줄을 고쳤을 때 합치는 기준)
   acked: new Map(), // "kind/id" → 내가 보낸 것에 서버가 매긴 번호(그보다 예전 값이 늦게 도착하면 버린다)
   peers: new Map(), // 연결 번호 → 같은 노트를 보고 있는 사람 { note, user, x, y, typing }
@@ -147,11 +148,27 @@ async function push() {
   }
 }
 
-let pulling = false;
+let pullWork = null; // 받는 중이면 그 일의 약속
 let pullAgain = false;
-async function pull() {
-  if (pulling) return void (pullAgain = true);
-  pulling = true;
+/**
+ * 서버에서 새로 생긴 것을 받아 온다. 이미 받는 중이면 끝난 뒤 한 번 더 받는다.
+ * 돌려주는 약속은 "그 사이 요청된 것까지 모두 받았을 때" 끝난다(초대를 수락한 뒤 노트가 왔는지 기다릴 때 쓴다).
+ */
+function pull() {
+  if (pullWork) {
+    pullAgain = true;
+    return pullWork;
+  }
+  pullWork = (async () => {
+    do {
+      pullAgain = false;
+      await pullOnce();
+    } while (pullAgain);
+  })().finally(() => (pullWork = null));
+  return pullWork;
+}
+
+async function pullOnce() {
   try {
     for (;;) {
       const { records, more, shares } = await api('GET', `/api/sync?since=${state.since}&limit=1000`);
@@ -167,12 +184,6 @@ async function pull() {
     renderNote();
   } catch (e) {
     setSync('off', '연결 끊김');
-  } finally {
-    pulling = false;
-    if (pullAgain) {
-      pullAgain = false;
-      pull();
-    }
   }
 }
 
@@ -194,6 +205,44 @@ function applyShares(shares) {
   }
   state.sharedWithMe = withMe;
   state.sharedByMe = new Map(shares.byMe.map((s) => [s.noteId, s]));
+  state.invites = shares.invites ?? [];
+  renderInvites();
+}
+
+/** 받은 초대를 목록 위에 보여 준다. 수락해야 노트가 목록에 들어온다. */
+function renderInvites() {
+  $('invites').replaceChildren(
+    ...state.invites.map((inv) => {
+      const card = document.createElement('div');
+      card.className = 'invite';
+      const who = document.createElement('span');
+      who.textContent = `${inv.owner.name || inv.owner.email}님의 초대 · ${inv.role === 'view' ? '보기만' : '편집'}`;
+      const title = document.createElement('b');
+      title.textContent = inv.title || '(제목 없음)';
+      const row = document.createElement('div');
+      row.className = 'row';
+      const answer = (label, what, primary) => {
+        const b = document.createElement('button');
+        b.textContent = label;
+        if (primary) b.className = 'primary';
+        b.onclick = async () => {
+          for (const x of row.children) x.disabled = true;
+          try {
+            await api('POST', `/api/invites/${inv.noteId}/${what}`);
+            await pull();
+            if (what === 'accept' && state.notes.has(inv.noteId)) openNote(inv.noteId);
+          } catch (e) {
+            alert(e.message);
+            await pull(); // 주인이 그 사이 취소했으면 목록에서 사라진다
+          }
+        };
+        return b;
+      };
+      row.append(answer('수락', 'accept', true), answer('거절', 'decline', false));
+      card.append(who, title, row);
+      return card;
+    }),
+  );
 }
 
 /** 서버에서 온 레코드 하나를 메모리에 반영한다. */
@@ -943,7 +992,7 @@ function renderShare(info) {
   $('members').replaceChildren(
     row(info.owner.name || info.owner.email, `${info.owner.email} · 주인`),
     ...info.members.map((m) => {
-      const sub = `${m.email}${m.email === me ? ' (나)' : ''}${m.joined ? '' : ' · 아직 열어 보지 않음'}`;
+      const sub = `${m.email}${m.email === me ? ' (나)' : ''}${m.pending ? ' · 수락을 기다리는 중' : ''}`;
       if (!owner) return row(m.name || m.email, `${sub} · ${m.role === 'view' ? '보기만' : '편집'}`);
       const role = document.createElement('select');
       role.setAttribute('aria-label', `${m.email}의 권한`);
@@ -952,7 +1001,7 @@ function renderShare(info) {
       role.onchange = () => shareCall('POST', 'members', { email: m.email, role: role.value });
       const out = document.createElement('button');
       out.className = 'link danger';
-      out.textContent = '내보내기';
+      out.textContent = m.pending ? '초대 취소' : '내보내기';
       out.onclick = () => shareCall('DELETE', 'members', { email: m.email });
       return row(m.name || m.email, sub, role, out);
     }),

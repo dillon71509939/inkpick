@@ -222,7 +222,7 @@ class _ShareSheetState extends State<_ShareSheet> {
               ),
               Padding(
                 padding: EdgeInsets.only(top: 4),
-                child: Text('메일은 보내지 않습니다. 그 이메일의 구글 계정으로 로그인하면 노트 목록에 나타납니다.',
+                child: Text('메일은 보내지 않습니다. 그 이메일의 구글 계정으로 로그인하면 초대가 보이고, 수락하면 노트가 목록에 나타납니다.',
                     style: TextStyle(fontSize: 12, color: kMuted)),
               ),
             ],
@@ -251,7 +251,7 @@ class _ShareSheetState extends State<_ShareSheet> {
                   dense: true,
                   title: Text(m.name.isNotEmpty ? m.name : m.email),
                   subtitle: Text(
-                    '${m.email}${m.joined ? '' : ' · 아직 열어 보지 않음'}'
+                    '${m.email}${m.pending ? ' · 수락을 기다리는 중' : ''}'
                     '${info.isOwner ? '' : ' · ${m.role == 'view' ? '보기만' : '편집'}'}',
                   ),
                   trailing: !info.isOwner
@@ -261,7 +261,7 @@ class _ShareSheetState extends State<_ShareSheet> {
                           children: [
                             _roleMenu(m.role, (String v) => _do(() => _sync.invite(uid, m.email, v))),
                             IconButton(
-                              tooltip: '내보내기',
+                              tooltip: m.pending ? '초대 취소' : '내보내기',
                               icon: Icon(Icons.person_remove_outlined, color: kRed),
                               onPressed: _busy ? null : () => _do(() => _sync.removeMember(uid, m.email)),
                             ),
@@ -274,6 +274,72 @@ class _ShareSheetState extends State<_ShareSheet> {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// 받은 초대를 보여 주는 띠. 초대가 없으면 아무것도 그리지 않는다.
+/// 이메일로 초대받은 노트는 여기서 수락해야 목록에 들어온다(원하지 않는 노트가 끼어들지 않게).
+class InviteBanner extends StatelessWidget {
+  const InviteBanner({super.key});
+
+  Future<void> _answer(BuildContext context, Invite invite, bool accept) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final error = await SyncService.instance.answerInvite(invite.noteId, accept: accept);
+    messenger.showSnackBar(
+      SnackBar(content: Text(error ?? (accept ? '"${invite.title}" 노트에 들어갔습니다.' : '초대를 거절했습니다.'))),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<List<Invite>>(
+      valueListenable: SyncService.instance.invites,
+      builder: (BuildContext context, List<Invite> invites, Widget? _) {
+        if (invites.isEmpty) return SizedBox.shrink();
+        return Column(
+          children: [
+            for (final invite in invites)
+              Card(
+                margin: EdgeInsets.fromLTRB(12, 8, 12, 0),
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(14, 10, 8, 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.mail_outline, size: 18, color: kPrimaryFg),
+                          SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              '${invite.owner}님의 초대 · ${invite.role == 'view' ? '보기만' : '편집'}',
+                              style: TextStyle(fontSize: 13, color: kMuted),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Text(
+                        invite.title.isEmpty ? '(제목 없음)' : invite.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          TextButton(onPressed: () => _answer(context, invite, false), child: Text('거절')),
+                          SizedBox(width: 4),
+                          FilledButton(onPressed: () => _answer(context, invite, true), child: Text('수락')),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 }

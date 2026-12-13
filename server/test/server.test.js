@@ -433,7 +433,7 @@ test('공유(링크): 링크로 들어온 사람이 예전 내용까지 받고, 
   });
 });
 
-test('공유(이메일 초대): 아직 가입하지 않은 사람도 초대할 수 있고, 보기 권한은 고치지 못한다', async () => {
+test('공유(이메일 초대): 받은 사람이 수락해야 노트가 보이고, 거절할 수 있고, 보기 권한은 고치지 못한다', async () => {
   await withServer(async (s) => {
     const ann = await login(s.base, 'ann');
     await pushAs(s, ann, [noteRec('n1'), stroke('s1', 'n1', 10)]);
@@ -441,11 +441,24 @@ test('공유(이메일 초대): 아직 가입하지 않은 사람도 초대할 �
     assert.equal((await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'nope' } })).status, 400);
     assert.equal((await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'ann@example.com' } })).status, 400);
     const invited = await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: ' Cara@Example.com ', role: 'view' } });
-    assert.deepEqual(invited.json.members, [{ email: 'cara@example.com', name: '', role: 'view', via: 'invite', joined: false }]);
+    assert.deepEqual(invited.json.members, [{ email: 'cara@example.com', name: '', role: 'view', via: 'invite', joined: false, pending: true }]);
 
-    // cara가 나중에 가입하면 노트가 보인다
+    // cara가 나중에 가입하면 초대가 와 있다. 수락하기 전에는 제목만 보이고 노트 내용은 오지 않는다
     const cara = await login(s.base, 'cara');
-    const got = await pullAs(s, cara);
+    const before = await pullAs(s, cara);
+    assert.equal(before.records.length, 0);
+    assert.deepEqual(before.shares.withMe, []);
+    assert.deepEqual(before.shares.invites, [{ noteId: 'n1', role: 'view', title: 'n1', owner: { name: 'ann', email: 'ann@example.com' } }]);
+    // 수락 전에는 공유 설정을 볼 수 없다
+    assert.equal((await call(s.base, 'GET', '/api/notes/n1/share', { token: cara })).status, 404);
+    // 남의 초대는 수락할 수 없다
+    const eve = await login(s.base, 'eve');
+    assert.equal((await call(s.base, 'POST', '/api/invites/n1/accept', { token: eve })).status, 404);
+    // 수락하면 노트가 보인다
+    assert.deepEqual((await call(s.base, 'POST', '/api/invites/n1/accept', { token: cara })).json, { noteId: 'n1', role: 'view' });
+    assert.equal((await call(s.base, 'POST', '/api/invites/n1/accept', { token: cara })).status, 404); // 두 번은 안 된다
+    const got = await pullAs(s, cara, before.latest);
+    assert.deepEqual(got.shares.invites, []);
     assert.deepEqual(got.records.map((r) => r.id).sort(), ['n1', 's1']);
     assert.equal(got.shares.withMe[0].role, 'view');
     assert.equal((await call(s.base, 'POST', '/api/notes/n1/members', { token: cara, body: { email: 'x@example.com' } })).status, 403);
@@ -464,6 +477,18 @@ test('공유(이메일 초대): 아직 가입하지 않은 사람도 초대할 �
     assert.equal((await call(s.base, 'DELETE', '/api/notes/n1/members', { token: cara, body: { email: 'someone@example.com' } })).status, 403);
     assert.equal((await call(s.base, 'DELETE', '/api/notes/n1/members', { token: cara, body: { email: 'cara@example.com' } })).status, 200);
     assert.deepEqual((await pullAs(s, cara)).shares.withMe, []);
+
+    // 거절: 명단에서 빠지고 노트는 끝내 오지 않는다
+    await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'eve@example.com' } });
+    assert.equal((await pullAs(s, eve)).shares.invites.length, 1);
+    assert.equal((await call(s.base, 'POST', '/api/invites/n1/decline', { token: eve })).status, 200);
+    assert.deepEqual((await pullAs(s, eve)).shares.invites, []);
+    assert.equal((await pullAs(s, eve)).records.length, 0);
+    assert.equal((await call(s.base, 'GET', '/api/notes/n1/share', { token: ann })).json.members.some((m) => m.email === 'eve@example.com'), false);
+    // 주인이 초대를 취소하면(내보내기) 받은 쪽의 초대도 사라진다
+    await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'eve@example.com' } });
+    await call(s.base, 'DELETE', '/api/notes/n1/members', { token: ann, body: { email: 'eve@example.com' } });
+    assert.deepEqual((await pullAs(s, eve)).shares.invites, []);
   });
 });
 
@@ -473,6 +498,7 @@ test('공유: 같은 글 줄을 둘이 동시에 고치면 합쳐지고, 고친 
     const bob = await login(s.base, 'bob');
     await pushAs(s, ann, [noteRec('n1'), lineRec('n1', 3, '자바 시험')]);
     await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'bob@example.com' } });
+    await call(s.base, 'POST', '/api/invites/n1/accept', { token: bob });
 
     const a = await openSocket(s.base, ann);
     const b = await openSocket(s.base, bob);
@@ -503,6 +529,7 @@ test('접속 표시: 같은 노트를 보는 사람끼리만 커서가 전해지
     const eve = await login(s.base, 'eve');
     await pushAs(s, ann, [noteRec('n1')]);
     await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'bob@example.com' } });
+    await call(s.base, 'POST', '/api/invites/n1/accept', { token: bob });
     const a = await openSocket(s.base, ann);
     const b = await openSocket(s.base, bob);
     const e = await openSocket(s.base, eve);
@@ -545,9 +572,11 @@ test('계정을 지우면 공유한 것과 공유받은 것이 모두 끊긴다'
     await pushAs(s, bob, [noteRec('b1')]);
     await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'bob@example.com' } });
     await call(s.base, 'POST', '/api/notes/b1/members', { token: bob, body: { email: 'ann@example.com' } });
+    await call(s.base, 'POST', '/api/invites/n1/accept', { token: bob });
+    await call(s.base, 'POST', '/api/invites/b1/accept', { token: ann });
     await call(s.base, 'DELETE', '/api/me', { token: ann, body: { confirm: 'ann@example.com' } });
     const left = await pullAs(s, bob);
-    assert.deepEqual(left.shares, { withMe: [], byMe: [] });
+    assert.deepEqual(left.shares, { withMe: [], byMe: [], invites: [] });
     assert.deepEqual(left.records.map((r) => r.id), ['b1']);
     // 같은 이메일로 다시 가입해도 예전 공유가 살아나지 않는다
     const again = await login(s.base, 'ann');
@@ -561,7 +590,9 @@ test('보안 머리말: 페이지에는 콘텐츠 보안 정책이, 모든 응�
   const s = await start(path.join(dir, 'db.sqlite'), { publicDir: new URL('../public', import.meta.url).pathname });
   try {
     const page = await fetch(s.base + '/');
-    assert.match(page.headers.get('content-security-policy'), /script-src 'self' https:\/\/accounts\.google\.com\/gsi\/client/);
+    assert.match(page.headers.get('content-security-policy'), /script-src 'self' 'nonce-[A-Za-z0-9+\/=]{20,}' https:\/\/accounts\.google\.com\/gsi\/client/);
+    // 표식(nonce)은 요청마다 다르다
+    assert.notEqual(page.headers.get('content-security-policy'), (await fetch(s.base + '/')).headers.get('content-security-policy'));
     assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
     assert.equal(page.headers.get('x-frame-options'), 'DENY');
     assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
@@ -615,21 +646,17 @@ test('모든 기기에서 로그아웃: 그 전에 만든 토큰은 못 쓰고, 
   });
 });
 
-test('이메일 초대로는 상대가 가입했는지, 이름이 무엇인지 알 수 없다(노트를 열어 본 뒤에만 보인다)', async () => {
+test('이메일 초대로는 상대가 가입했는지, 이름이 무엇인지 알 수 없다(수락한 뒤에만 보인다)', async () => {
   await withServer(async (s) => {
     const ann = await login(s.base, 'ann');
     const bob = await login(s.base, 'bob'); // bob은 이미 가입해 있다
     await pushAs(s, ann, [noteRec('n1')]);
     const invited = (await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'bob@example.com' } })).json;
-    assert.deepEqual(invited.members, [{ email: 'bob@example.com', name: '', role: 'edit', via: 'invite', joined: false }]);
-    // bob이 노트를 열어 보면(같이 보는 사람으로 들어오면) 그때부터 이름이 보인다
-    const b = await openSocket(s.base, bob);
-    await b.next();
-    b.ws.send(JSON.stringify({ type: 'presence', note: 'n1' }));
-    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(invited.members, [{ email: 'bob@example.com', name: '', role: 'edit', via: 'invite', joined: false, pending: true }]);
+    // bob이 초대를 수락하면 그때부터 이름이 보인다
+    await call(s.base, 'POST', '/api/invites/n1/accept', { token: bob });
     const after = (await call(s.base, 'GET', '/api/notes/n1/share', { token: ann })).json;
-    assert.deepEqual(after.members, [{ email: 'bob@example.com', name: 'bob', role: 'edit', via: 'invite', joined: true }]);
-    b.ws.close();
+    assert.deepEqual(after.members, [{ email: 'bob@example.com', name: 'bob', role: 'edit', via: 'invite', joined: true, pending: false }]);
   });
 });
 

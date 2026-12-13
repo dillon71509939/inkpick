@@ -13,6 +13,7 @@ import '../util/folder_rules.dart';
 import '../util/note_sort.dart';
 import 'note_editor_page.dart';
 import 'text_input_page.dart';
+import 'share_sheet.dart';
 import 'theme.dart';
 import 'widgets/folder_dialogs.dart';
 import 'widgets/ink_canvas.dart';
@@ -429,7 +430,12 @@ class _NotesPageState extends State<NotesPage> {
       },
       child: Scaffold(
         appBar: _selecting ? _buildSelectionBar(shown, inTrash) : _buildAppBar(),
-        body: LayoutBuilder(
+        // 받은 초대가 있으면 맨 위에 보여 준다(수락해야 노트가 목록에 들어온다)
+        body: Column(
+          children: [
+            InviteBanner(),
+            Expanded(
+              child: LayoutBuilder(
           builder: (BuildContext context, BoxConstraints box) {
             _wide = box.maxWidth >= _wideBreakpoint;
             if (_wide) {
@@ -465,6 +471,9 @@ class _NotesPageState extends State<NotesPage> {
               ],
             );
           },
+              ),
+            ),
+          ],
         ),
       ),
     );

@@ -58,6 +58,29 @@ class SharedNote {
       );
 }
 
+/// 이메일로 받고 아직 답하지 않은 초대. 수락하기 전에는 노트의 제목만 안다.
+class Invite {
+  final String noteId;
+  final String title;
+  final String role; // 'edit' | 'view'
+  final String ownerName;
+  final String ownerEmail;
+  const Invite({required this.noteId, required this.title, required this.role, required this.ownerName, required this.ownerEmail});
+
+  String get owner => ownerName.isNotEmpty ? ownerName : ownerEmail;
+
+  factory Invite.fromJson(Map<String, dynamic> j) {
+    final owner = Map<String, dynamic>.from((j['owner'] as Map?) ?? const <String, dynamic>{});
+    return Invite(
+      noteId: (j['noteId'] as String?) ?? '',
+      title: (j['title'] as String?) ?? '',
+      role: (j['role'] as String?) ?? 'edit',
+      ownerName: (owner['name'] as String?) ?? '',
+      ownerEmail: (owner['email'] as String?) ?? '',
+    );
+  }
+}
+
 /// 같은 노트를 지금 보고 있는 다른 사람(다른 기기)
 class Peer {
   final int id; // 연결 번호(한 사람이 기기 둘로 보면 둘로 온다)
@@ -79,7 +102,7 @@ class ShareInfo {
   final bool linkOn;
   final String linkRole;
   final String linkToken; // 주인에게만 온다
-  final List<({String email, String name, String role, bool joined})> members;
+  final List<({String email, String name, String role, bool joined, bool pending})> members;
   const ShareInfo({
     required this.role,
     required this.ownerName,
@@ -110,6 +133,7 @@ class ShareInfo {
             name: (m['name'] as String?) ?? '',
             role: (m['role'] as String?) ?? 'edit',
             joined: m['joined'] == true,
+            pending: m['pending'] == true, // 초대했지만 아직 수락하지 않았다
           )
       ],
     );
@@ -158,6 +182,9 @@ class SyncService {
   /// 남이 나와 공유한 노트(uid → 권한과 주인), 내가 공유한 노트의 uid. 서버가 받을 때마다 통째로 알려 준다.
   Map<String, SharedNote> _sharedWithMe = <String, SharedNote>{};
   Set<String> _sharedByMe = <String>{};
+
+  /// 받고 아직 답하지 않은 초대들(노트 목록 위에 보여 준다)
+  final ValueNotifier<List<Invite>> invites = ValueNotifier<List<Invite>>(const <Invite>[]);
 
   /// 공유 상태가 바뀔 때마다 1씩 오른다(목록의 "공유" 표시, 필기 화면의 권한이 이것을 본다).
   final ValueNotifier<int> sharesRevision = ValueNotifier<int>(0);
@@ -251,6 +278,7 @@ class SyncService {
     _socket = null;
     _peers.clear();
     peers.value = const <Peer>[];
+    invites.value = const <Invite>[];
     await _db.setSetting('sync_token', '');
     status.value = const SyncStatus();
     try {
@@ -330,6 +358,24 @@ class SyncService {
     sharesRevision.value++;
   }
 
+  /// 받은 초대를 수락하거나 거절한다. 잘되면 null, 아니면 보여 줄 말.
+  Future<String?> answerInvite(String noteId, {required bool accept}) async {
+    try {
+      await _request('POST', '/api/invites/$noteId/${accept ? 'accept' : 'decline'}');
+      invites.value = <Invite>[
+        for (final i in invites.value)
+          if (i.noteId != noteId) i
+      ];
+      await sync(); // 수락했으면 노트를 받아 온다
+      return null;
+    } on SyncHttpException catch (e) {
+      poke(Duration.zero); // 주인이 그 사이 취소했으면 목록에서 사라진다
+      return e.message;
+    } catch (_) {
+      return '서버에 연결하지 못했습니다.';
+    }
+  }
+
   /// 초대 링크(또는 그 안의 글자)로 노트에 들어간다. 잘되면 null, 아니면 보여 줄 말.
   Future<String?> join(String link) async {
     final token = joinTokenOf(link);
@@ -380,6 +426,9 @@ class SyncService {
       );
     }
     final byMe = <String>{for (final v in (shares['byMe'] as List? ?? const <Object?>[])) (v as Map)['noteId'] as String};
+    invites.value = <Invite>[
+      for (final v in (shares['invites'] as List? ?? const <Object?>[])) Invite.fromJson(Map<String, dynamic>.from(v as Map))
+    ];
     final gone = <String>[for (final uid in _sharedWithMe.keys) if (!withMe.containsKey(uid)) uid];
     final changed = gone.isNotEmpty ||
         withMe.length != _sharedWithMe.length ||

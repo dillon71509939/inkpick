@@ -107,6 +107,7 @@
     <button id="new-note" class="primary">새 노트</button>
     <input id="search" type="search" placeholder="노트 검색" aria-label="노트 검색">
     <select id="filter" aria-label="보여 줄 노트"></select>
+    <div id="invites" aria-live="polite"></div>
     <ul id="notes"></ul>
     <footer>
       <span id="who"></span>
@@ -174,7 +175,7 @@
         <select id="invite-role" aria-label="권한"><option value="edit">편집</option><option value="view">보기만</option></select>
         <button>초대</button>
       </form>
-      <p class="muted">메일은 보내지 않습니다. 그 이메일의 구글 계정으로 로그인하면 노트 목록에 나타납니다.</p>
+      <p class="muted">메일은 보내지 않습니다. 그 이메일의 구글 계정으로 로그인하면 초대가 보이고, 수락하면 노트가 목록에 나타납니다.</p>
     </section>
   </div>
   <!-- 공유받은 사람에게 보이는 부분 -->

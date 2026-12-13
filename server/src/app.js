@@ -9,6 +9,7 @@
 //   GET/POST /api/notes/:id/share            공유 설정 보기 / 초대 링크 켜고 끄기
 //   POST/DELETE /api/notes/:id/members       이메일로 초대 / 내보내기(본인이 부르면 나가기)
 //   POST /api/join                           초대 링크로 들어가기
+//   POST /api/invites/:id/accept|decline     이메일로 받은 초대 수락 / 거절
 //   그 밖의 주소            public 폴더의 웹페이지
 //
 // 공유한 노트의 레코드는 계속 주인의 것으로 저장된다. 같이 쓰는 사람이 보낸 레코드는 서버가 주인의 자리에 넣는다.
@@ -44,18 +45,21 @@ const SECURITY_HEADERS = {
  * 웹페이지가 불러올 수 있는 것을 정한다(콘텐츠 보안 정책).
  * 스크립트는 이 서버의 파일과 구글 로그인 것만 실행된다. 누가 노트 제목이나 이름에 스크립트를 넣어도 실행되지 않는다.
  */
-const CSP = [
-  "default-src 'self'",
-  "script-src 'self' https://accounts.google.com/gsi/client",
-  "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style",
-  "frame-src https://accounts.google.com/gsi/",
-  "connect-src 'self' wss: https://accounts.google.com/gsi/",
-  "img-src 'self' data: https://*.googleusercontent.com",
-  "object-src 'none'",
-  "base-uri 'none'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
-].join('; ');
+// Cloudflare가 끼워 넣는 것(방문 통계, 봇 확인)도 허용한다. 페이지 안에 직접 적힌 스크립트는
+// 요청마다 새로 만든 표식(nonce)이 붙은 것만 실행된다: Cloudflare는 이 머리말에서 표식을 읽어 자기 스크립트에 붙인다.
+const csp = (nonce) =>
+  [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}' https://accounts.google.com/gsi/client https://static.cloudflareinsights.com`,
+    "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style",
+    "frame-src https://accounts.google.com/gsi/",
+    "connect-src 'self' wss: https://accounts.google.com/gsi/ https://cloudflareinsights.com",
+    "img-src 'self' data: https://*.googleusercontent.com",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ');
 const MAX_RECORDS = 2000; // 한 번에 보낼 수 있는 레코드 수
 const MAX_RECORD_BYTES = 512 * 1024; // 레코드 하나의 최대 크기
 const ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
@@ -427,8 +431,9 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
         } catch (e) {
           throw new HttpError(400, e.message);
         }
+        // 받은 사람에게 "초대가 왔다"고 알린다. 수락하기 전에는 노트 내용이 가지 않는다
         const invited = store.userByEmail(clean);
-        if (invited) notify(invited.id, store.latest(invited.id), '');
+        if (invited) notifyShares(invited.id);
         notifyShares(user.id);
         return send(res, 200, info());
       }
@@ -451,6 +456,26 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
         return send(res, 200, isOwner ? info() : { ok: true });
       }
       throw new HttpError(404, '없는 주소입니다.');
+    }
+
+    // 이메일로 받은 초대에 답하기. 수락해야 노트가 보인다
+    const inviteRoute = /^\/api\/invites\/([A-Za-z0-9_.:-]{1,80})\/(accept|decline)$/.exec(url.pathname);
+    if (inviteRoute && req.method === 'POST') {
+      const user = await requireUser(req);
+      limit(`share:${user.id}`, RATE.share);
+      const [, noteId, answer] = inviteRoute;
+      if (answer === 'accept') {
+        const done = store.acceptInvite(user.id, noteId);
+        if (!done) throw new HttpError(404, '그런 초대가 없습니다. 주인이 취소했을 수 있습니다.');
+        notify(user.id, store.latest(user.id), '');
+        notifyShares(done.ownerId);
+        return send(res, 200, { noteId, role: done.role });
+      }
+      const ownerId = store.declineInvite(user.id, noteId);
+      if (ownerId == null) throw new HttpError(404, '그런 초대가 없습니다. 주인이 취소했을 수 있습니다.');
+      notifyShares(ownerId);
+      notifyShares(user.id);
+      return send(res, 200, { ok: true });
     }
 
     // 초대 링크로 들어가기. 로그인한 사람만, 링크가 켜져 있을 때만
@@ -549,7 +574,7 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       if (isPage) body = Buffer.from(await withVersions(body.toString('utf8')));
       res.writeHead(200, {
         ...SECURITY_HEADERS,
-        ...(isPage ? { 'content-security-policy': CSP } : {}),
+        ...(isPage ? { 'content-security-policy': csp(randomBytes(16).toString('base64')) } : {}),
         'content-type': MIME[path.extname(file)] ?? 'application/octet-stream',
         // 페이지는 매번 새로 받고, 지문이 붙은 파일(?v=…)은 내용이 바뀌면 주소가 바뀌니 오래 보관해도 된다
         'cache-control': isPage ? 'no-store' : url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'no-cache',

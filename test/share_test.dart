@@ -27,6 +27,7 @@ void main() {
       expect(info.linkUrl.endsWith('/?join=tok12345678901234567'), isTrue);
       expect(info.members.single.email, 'b@example.com');
       expect(info.members.single.joined, isFalse);
+      expect(info.members.single.pending, isFalse);
       // 공유받은 사람에게는 링크 글자가 오지 않는다
       final guest = ShareInfo.fromJson(<String, dynamic>{
         'role': 'view',
@@ -36,6 +37,18 @@ void main() {
       });
       expect(guest.isOwner, isFalse);
       expect(guest.linkUrl, '');
+    });
+    test('받은 초대 읽기', () {
+      final i = Invite.fromJson(<String, dynamic>{
+        'noteId': 'n1',
+        'role': 'view',
+        'title': '팀 회의',
+        'owner': <String, dynamic>{'name': '', 'email': 'a@example.com'},
+      });
+      expect(i.noteId, 'n1');
+      expect(i.title, '팀 회의');
+      expect(i.role, 'view');
+      expect(i.owner, 'a@example.com'); // 이름이 없으면 이메일
     });
     test('공유받은 노트의 권한', () {
       expect(const SharedNote(role: 'view', ownerName: '', ownerEmail: 'a@example.com').canEdit, isFalse);

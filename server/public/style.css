@@ -194,3 +194,11 @@ dialog .error:empty { display: none; }
 #members li { display: flex; gap: 8px; align-items: center; }
 #members .who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #members .who small { color: var(--muted); display: block; }
+
+/* 받은 초대: 수락하기 전에는 목록에 넣지 않고 여기에 따로 보여 준다 */
+#invites { display: grid; gap: 8px; }
+#invites:empty { display: none; }
+#invites .invite { border: 1px solid var(--primary); border-radius: 12px; padding: 10px 12px; background: var(--card); font-size: 14px; }
+#invites .invite b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#invites .invite .row { display: flex; gap: 8px; margin-top: 8px; }
+#invites .invite .row button { flex: 1; }
