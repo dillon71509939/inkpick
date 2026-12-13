@@ -293,6 +293,18 @@ void main() {
       expect(d.subject?.name, '데이터구조'); // 줄임말 '데구' → 과목
       expect(d.raw, '금욜 3시 교수님 면담');
     });
+    test('날짜만 적힌 줄은 LLM이 일정이라고 해도 일정으로 보지 않는다', () {
+      for (final text in <String>['12월 18일 금요일', '다음주 목요일 일정', '12/18 (금)', '담주 월요일', '담주 수']) {
+        final rule = parser.parse(text, now: now);
+        expect(isDateHeading(rule), isTrue, reason: text);
+        expect(decideSchedule(rule: rule, llm: llm, text: text, subjects: subjects).isSuggestible, isFalse, reason: text);
+      }
+      // 날짜 옆에 내용이 있으면 머리말이 아니다
+      for (final text in <String>['12/20 동아리 엠티', '금욜 3시 교수님 면담', '담주 월요일 인공지능개론']) {
+        expect(isDateHeading(parser.parse(text, now: now)), isFalse, reason: text);
+      }
+      expect(parser.parse('12월 18일 금요일', now: now).subjectHint, isNull); // 요일은 과목 후보가 아니다
+    });
     test('둘 다 없으면 일정이 아니다', () {
       final rule = parser.parse('스택은 후입선출', now: now);
       final d = decideSchedule(rule: rule, llm: null, text: '스택은 후입선출', subjects: subjects);
