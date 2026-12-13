@@ -218,6 +218,28 @@ void main() {
       // 아랫줄에 과목이 따로 있으면 그것을 쓴다
       expect(p('오후 2시 자바 퀴즈').inheritDate(<ParseResult>[head]).title, '자바프로그래밍 퀴즈');
     });
+    test('세 줄에 나눠 쓴 일정: "아닌"이 붙은 이름은 빼고 가장 가까운 줄의 이름을 쓴다', () {
+      final l1 = p('오 모레 객체지향이 아닌');
+      final l2 = p('머신러닝 딥러닝');
+      final l3 = p('오후 8시 시험이다');
+      expect(l1.subjectHint, isNull); // 아니라고 한 낱말
+      expect(l2.subjectHint, '머신러닝');
+      expect(l3.subjectHint, isNull); // "시험이다"의 "이다"는 과목이 아니다
+      final r = l3.inheritDate(<ParseResult>[l2, l1]); // 가까운 줄이 먼저
+      expect(r.isSuggestible, isTrue);
+      expect(r.title, '머신러닝 시험');
+    });
+    test('"내일 모레"는 모레로 읽는다', () {
+      // 기준일은 11/12(목). 내일 = 13일, 모레 = 14일
+      expect(p('오 내일 모레 객체지향이 아닌').date?.day, 14);
+      expect(p('내일모레 자바 시험').date?.day, 14);
+      expect(p('내일 자바 시험').date?.day, 13);
+    });
+    test('종류 낱말에 붙은 꼬리는 과목 후보가 아니다', () {
+      expect(p('내일 시험이다').subjectHint, isNull);
+      expect(p('내일 과제임').subjectHint, isNull);
+      expect(p('내일 운영체제시험').subjectHint, '운영체제'); // 앞에 붙은 이름은 남는다
+    });
     test('문장 끝말은 과목 후보가 아니다', () {
       expect(p('다음 주 화요일 퀴즈 봅니다.').subjectHint, isNull);
       expect(p('내일 휴강').subjectHint, isNull);

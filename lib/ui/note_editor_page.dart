@@ -1240,6 +1240,9 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     final d = r.date;
     if (d == null) return true;
     if (e.type != (r.type ?? e.type) || e.hasTime != r.hasTime) return false;
+    // 날짜가 같아도 제목이 달라졌으면 고친다(줄에 과목을 덧붙였거나 고쳐 쓴 경우).
+    // 사용자가 과목을 직접 골라 둔 일정은 건드리지 않는다
+    if (r.type != null && (r.subject != null || e.subjectId == null) && e.title != r.title) return false;
     if (r.hasTime) return e.date == d;
     return sameDay(e.date, d);
   }

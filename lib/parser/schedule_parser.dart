@@ -74,18 +74,27 @@ class ParseResult {
     final minutes = timeMinutes;
     if (date != null || minutes == null || isRange) return this;
     var seen = 0;
+    // 과목도 윗줄에서 이어받는다: "담주 월요일 인공지능개론" 아래의 "오전 9시30분 시험" → 인공지능개론 시험.
+    // 날짜가 적힌 줄까지 올라가는 동안 가장 가까운 줄의 과목(또는 과목으로 보이는 이름)을 쓴다:
+    //   모레 객체지향이 아닌 / 머신러닝 딥러닝 / 오후 8시 시험  → 머신러닝 시험
+    // 이 줄에 과목이 따로 있으면 그것을 쓴다.
+    final mine = subject != null || subjectHint != null;
+    Subject? nearSubject;
+    String? nearHint;
     for (final p in previous) {
       if (++seen > 8) break;
+      if (p.isRange) continue;
+      if (nearSubject == null && nearHint == null) {
+        nearSubject = p.subject;
+        nearHint = p.subject == null ? p.subjectHint : null;
+      }
       final d = p.date;
-      if (d == null || p.isRange) continue;
-      // 과목도 그 줄에서 이어받는다: "담주 월요일 인공지능개론" 아래의 "오전 9시30분 시험" → 인공지능개론 시험.
-      // 이 줄에 과목(또는 과목으로 보이는 낱말)이 따로 있으면 그것을 쓴다.
-      final mine = subject != null || subjectHint != null;
+      if (d == null) continue;
       return copyWith(
         date: DateTime(d.year, d.month, d.day, minutes ~/ 60, minutes % 60),
         hasTime: true,
-        subject: mine ? null : p.subject,
-        subjectHint: mine || p.subject != null ? null : p.subjectHint,
+        subject: mine ? null : nearSubject,
+        subjectHint: mine ? null : nearHint,
       );
     }
     return this;
@@ -494,8 +503,11 @@ class ScheduleParser {
     '까지', '부터', '제출', '범위', '있음', '없음', '공지', '안내', '수업', '시간', '교수님', '이번', '다음', '오늘', '내일',
     '실시', '준비', '예정', '진행', '참고', '필수', '완료', '확인', '변경', '장소', '강의실',
     '시작', '종료', '마감', '일정', '오전', '오후', '아침', '저녁', '점심', '정규', '온라인', '대면', '중요', '주의', '기한',
+    '이다', '아닌', '아니라', '아니고', '아님', '말고', '그리고', '또는', '관련', '대한', '우리', '이제', '진짜', '정말', '너무', '근데', '그냥', '모레', '글피',
   };
-  static const List<String> _verbEndings = ['니다', '세요', '어요', '아요', '해요', '했음', '바람'];
+  static const List<String> _verbEndings = ['니다', '세요', '어요', '아요', '해요', '했음', '바람', '이다', '한다', '된다', '있다', '없다', '이야', '거야', '같다', '이래', '이네'];
+  // 바로 뒤에 이 말이 오면 그 낱말은 "이 과목이 아니다"라는 뜻이다("객체지향이 아닌 …")
+  static const List<String> _negations = ['아닌', '아니라', '아니고', '아님', '말고', '빼고', '제외'];
   static const List<String> _particles = ['까지', '부터', '에서', '은', '는', '이', '가', '을', '를', '의', '에', '도', '과', '와'];
 
   /// 사전에 없는 과목 후보: 날짜·시간·행위 표현을 지우고 남은 첫 낱말.
@@ -505,9 +517,15 @@ class ScheduleParser {
       if (u.isNotEmpty) rest = rest.replaceAll(u, ' ');
     }
     for (final (k, _) in _typeKeywords) {
-      rest = rest.replaceAll(k, ' ');
+      // 종류 낱말과 거기 붙은 꼬리("시험이다", "시험시작", "과제임")까지 지운다. 앞에 붙은 말("자바시험")은 남는다
+      rest = rest.replaceAll(RegExp('${RegExp.escape(k)}[가-힣]*'), ' ');
     }
-    for (var tok in rest.split(_reSpaces)) {
+    final tokens = rest.split(_reSpaces);
+    for (var i = 0; i < tokens.length; i++) {
+      var tok = tokens[i];
+      // "객체지향이 아닌 머신러닝": 아니라고 한 낱말은 과목이 아니다
+      final next = i + 1 < tokens.length ? tokens[i + 1] : '';
+      if (_negations.any((String n) => next.startsWith(n))) continue;
       tok = tok.replaceAll(RegExp(r'[^0-9A-Za-z가-힣]'), '');
       if (tok.length < 2 || _reHasDigit.hasMatch(tok) || _fillers.contains(tok)) continue;
       var looksLikeVerb = false;
