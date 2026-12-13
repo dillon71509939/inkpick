@@ -74,6 +74,7 @@ class _ChipInfo {
 
 class _NoteEditorPageState extends State<NoteEditorPage> {
   static const Duration _chipLifetime = Duration(seconds: 12);
+  static const Duration _chipQuick = Duration(seconds: 3); // 뒤에 기다리는 칩이 있을 때 알림 칩을 보여 주는 시간
   static const double _eraserRadius = 14;
 
   final AppDatabase _db = AppDatabase.instance;
@@ -170,6 +171,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
 
   Timer? _idleTimer;
   Timer? _chipTimer;
+  // 여러 줄을 이어서 쓰면 일정 칩이 한꺼번에 생긴다. 덮어쓰지 않고 차례로 보여 주려고 줄을 세운다
+  final List<_ChipInfo> _chipQueue = <_ChipInfo>[];
   Timer? _saveTimer;
 
   @override
@@ -1055,6 +1058,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
       }
       _activeRow = null;
       _chip = null;
+      _chipQueue.clear();
       _revision++;
     });
     // 획이 없어진 줄의 텍스트(와 그 줄에서 등록한 일정)를 정리한다
@@ -1263,7 +1267,15 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
       }
       final finalText = corrected ?? job.mlText;
       // ③ 교정된 문장을 먼저, 그다음 원래 후보들을 규칙 파서에 준다
-      final rule = await _service.interpret(<String>[finalText, ...job.candidates]);
+      var rule = await _service.interpret(<String>[finalText, ...job.candidates]);
+      if (!mounted) return;
+      // 시각만 적힌 줄은 AI 결과와 견주기 전에 앞줄의 날짜를 이어받는다.
+      // 이 순서가 아니면 "10시 데구 기말 시험" 같은 줄이 "AI만 찾은 일정"이 되어 자동 등록되지 않고 묻기만 한다
+      try {
+        rule = await _service.withContext(_note, row, rule);
+      } catch (e) {
+        debugPrint('앞줄 날짜 이어받기 실패: $e');
+      }
       if (!mounted) return;
       final decided = decideSchedule(
         rule: rule,
@@ -1346,15 +1358,30 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   }
 
   void _showChip(_ChipInfo info) {
+    final showing = _chip;
+    if (showing != null && showing.row != info.row) {
+      // 다른 줄의 칩이 떠 있다: 덮어쓰면 그 일정을 놓치므로 뒤에 세운다
+      _chipQueue.removeWhere((c) => c.row == info.row);
+      _chipQueue.add(info);
+      if (showing.kind != ScheduleChipKind.ask) {
+        // 떠 있는 것이 알림(등록·수정)이면 곧 다음 칩으로 넘긴다. 묻는 칩은 답할 시간을 그대로 준다
+        _chipTimer?.cancel();
+        _chipTimer = Timer(_chipQuick, _dismissChip);
+      }
+      return;
+    }
     _chipTimer?.cancel();
     setState(() => _chip = info);
-    _chipTimer = Timer(_chipLifetime, _dismissChip);
+    final quick = _chipQueue.isNotEmpty && info.kind != ScheduleChipKind.ask;
+    _chipTimer = Timer(quick ? _chipQuick : _chipLifetime, _dismissChip);
   }
 
   void _dismissChip() {
     _chipTimer?.cancel();
     if (!mounted) return;
     setState(() => _chip = null);
+    // 기다리던 칩이 있으면 이어서 보여 준다
+    if (_chipQueue.isNotEmpty && !_closing) _showChip(_chipQueue.removeAt(0));
   }
 
   /// 칩의 버튼: ask면 등록, registered·updated면 그 일정을 지운다.
@@ -1459,6 +1486,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     setState(() {
       _closing = true;
       _chip = null;
+      _chipQueue.clear();
     });
     _idleTimer?.cancel();
     _chipTimer?.cancel();
@@ -1546,6 +1574,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     setState(() {
       _docView = !_docView;
       _chip = null;
+      _chipQueue.clear();
     });
     if (_docView && _dirtyRows.isNotEmpty) _recognizeDirty();
   }
