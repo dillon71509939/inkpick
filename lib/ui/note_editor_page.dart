@@ -120,6 +120,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   double _canvasWidth = 360; // 종이의 너비(필기 좌표 기준). 화면보다 넓을 수 있다
   double _viewScale = 1; // 종이가 화면에 그려지는 비율(화면 맞춤 × 확대)
   double _zoom = 1; // 두 손가락으로 바꾼 배율(1 = 화면 너비에 맞춤, 0.25~4). 1보다 작으면 종이가 그만큼 넓게 펼쳐진다
+  int _extraRows = 0; // 아래 끝까지 밀어서 더 펼친 줄 수(이 노트를 보는 동안만)
+  double _extraWidth = 0; // 오른쪽 끝까지 밀어서 더 펼친 너비
   double? _baseWidth; // 배율 1일 때 화면 너비에 맞추는 종이 너비. 노트를 열 때와 "원래 크기"를 누를 때만 다시 잰다(쓰는 도중에 화면이 줄어들지 않게)
   double? _pendingV; // 확대한 뒤 다음 그리기에서 옮길 스크롤 자리
   double? _pendingH;
@@ -626,8 +628,36 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     final max = _scroll.position.maxScrollExtent;
     var next = _scroll.offset + dy;
     if (next < 0) next = 0;
-    if (next > max) next = max;
+    if (next > max) {
+      // 아래 끝이다. 종이를 더 펼치고, 다시 그린 다음에 마저 내려간다
+      if (dy > 0 && _growFor(next, null)) {
+        final want = next;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _scroll.hasClients) _scroll.jumpTo(want.clamp(0.0, _scroll.position.maxScrollExtent));
+        });
+      }
+      next = max;
+    }
     _scroll.jumpTo(next);
+  }
+
+  /// 스크롤하려는 자리([v] 세로, [h] 가로)가 종이 끝을 넘으면 종이를 그만큼(그리고 조금 더) 펼친다. 펼쳤으면 true.
+  /// 종이에는 끝이 없다. 다만 한 번에 한 화면쯤씩만 늘린다.
+  bool _growFor(double? v, double? h) {
+    var grown = false;
+    final scale = _viewScale <= 0 ? 1.0 : _viewScale;
+    if (v != null && _scroll.hasClients && v > _scroll.position.maxScrollExtent + 0.5) {
+      final over = v - _scroll.position.maxScrollExtent;
+      _extraRows += (over / (_note.rowHeight * scale)).ceil() + 10;
+      grown = true;
+    }
+    if (h != null && _hScroll.hasClients && h > _hScroll.position.maxScrollExtent + 0.5) {
+      final over = h - _hScroll.position.maxScrollExtent;
+      _extraWidth += over / scale + 240;
+      grown = true;
+    }
+    if (grown) setState(() {});
+    return grown;
   }
 
   /// 형광펜 굵기: 글씨 한 줄을 덮을 만큼(줄 간격에 맞춘다)
@@ -844,7 +874,9 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     final ratio = z / old;
     final v = ((_pendingV ?? _scroll.offset) + f.dy) * ratio - f.dy - pan.dy;
     final h = ((_pendingH ?? _hScroll.offset) + f.dx) * ratio - f.dx - pan.dx;
-    if (z == old && _pendingV == null) {
+    // 끝 쪽으로 밀고 있으면 종이를 더 펼친다(펼친 뒤에는 다시 그린 다음에 옮긴다)
+    final grown = _growFor(pan.dy < 0 ? v : null, pan.dx < 0 ? h : null);
+    if (z == old && _pendingV == null && !grown) {
       _jumpTo(v, h); // 밀기만 했으면 바로 옮긴다
       return;
     }
@@ -870,7 +902,13 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
 
   void _scrollXBy(double dx) {
     if (!_hScroll.hasClients) return;
-    _hScroll.jumpTo((_hScroll.offset + dx).clamp(0.0, _hScroll.position.maxScrollExtent));
+    final want = _hScroll.offset + dx;
+    if (dx > 0 && _growFor(null, want)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _hScroll.hasClients) _hScroll.jumpTo(want.clamp(0.0, _hScroll.position.maxScrollExtent));
+      });
+    }
+    _hScroll.jumpTo(want.clamp(0.0, _hScroll.position.maxScrollExtent));
   }
 
   void _resetZoom() {
@@ -1990,8 +2028,9 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
               final scale = c.maxWidth * _zoom / base;
               var pageWidth = need > base ? need : base;
               if (c.maxWidth / scale > pageWidth) pageWidth = c.maxWidth / scale;
+              pageWidth += _extraWidth;
               final viewRows = c.maxHeight.isFinite ? (c.maxHeight / (_note.rowHeight * scale)).ceil() + 2 : 0;
-              final rowCount = viewRows > contentRows ? viewRows : contentRows;
+              final rowCount = (viewRows > contentRows ? viewRows : contentRows) + _extraRows;
               _canvasWidth = pageWidth;
               _viewScale = scale;
               return Stack(

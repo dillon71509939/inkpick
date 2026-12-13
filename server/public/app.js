@@ -40,6 +40,7 @@ const state = {
   drawing: null, // 긋고 있는 획
   query: '',
   images: new Map(), // 노트 id → (그림 id → { x, y, w, h, src })
+  extent: { w: 0, h: 0 }, // 끝까지 밀어서 더 펼친 종이 크기(이 노트를 보는 동안만)
   zoom: 1, // 종이를 보는 배율(0.25~4). 좌표는 늘 종이 기준이라 필기와 동기화에는 영향이 없다
   docTab: 'text', // 문서 칸에서 보는 것: 글(text) 또는 앱이 만든 AI 정리본(ai)
   sel: { lines: new Set(), strokes: new Set(), images: new Set() }, // 선택 도구로 고른 글 줄(줄 번호), 획(id), 그림(id)
@@ -708,7 +709,11 @@ function renderNote(resetScroll = false) {
   drawPaper();
   renderTyped();
   renderLines();
-  if (resetScroll) $('paper-wrap').scrollTo(0, 0);
+  if (resetScroll) {
+    state.extent = { w: 0, h: 0 };
+    $('paper-wrap').scrollTo(0, 0);
+    drawPaper();
+  }
 }
 
 /** 제목 아래의 정보 줄: 폴더, 고친 때, 글과 그림의 양, 공유 상태. */
@@ -749,37 +754,41 @@ function drawPaper() {
   for (const s of strokes) for (const p of s.p) (maxX = Math.max(maxX, p[0])), (maxY = Math.max(maxY, p[1]));
   for (const l of state.lines.get(id)?.values() || []) if (l.y != null) maxY = Math.max(maxY, l.y);
   for (const im of state.images.get(id)?.values() || []) (maxX = Math.max(maxX, im.x + im.w)), (maxY = Math.max(maxY, im.y + im.h));
-  // 줄여 보면 그만큼 종이가 넓게 펼쳐진다(보이는 곳은 늘 종이로 찬다)
+  // 종이 크기: 쓴 곳, 보이는 곳(줄여 보면 그만큼 넓다), 끝까지 밀어서 펼친 곳 가운데 가장 큰 것
   const z = state.zoom;
-  const width = Math.max(Math.ceil(wrap.clientWidth / z), Math.ceil(maxX + 80));
-  const height = Math.max(Math.ceil(wrap.clientHeight / z), Math.ceil(maxY / rowH + 6) * rowH);
-  // 확대해도 선이 흐려지지 않게 그만큼 촘촘히 그린다. 너무 큰 그림판은 브라우저가 못 만들므로 한도를 둔다
-  let ratio = (window.devicePixelRatio || 1) * Math.max(1, z);
-  ratio = Math.min(ratio, 8000 / Math.max(width, height), Math.sqrt(48e6 / (width * height)));
+  const ext = state.extent;
+  const width = Math.max(Math.ceil(wrap.clientWidth / z), Math.ceil(maxX + 80), ext.w);
+  const height = Math.max(Math.ceil(wrap.clientHeight / z), Math.ceil(maxY / rowH + 6) * rowH, ext.h);
   const stage = $('zoom-stage');
   stage.style.width = width + 'px';
   stage.style.height = height + 'px';
   stage.style.transform = z === 1 ? '' : `scale(${z})`;
-  $('zoom-box').style.width = Math.floor(width * z) + 'px';
-  $('zoom-box').style.height = Math.floor(height * z) + 'px';
-  if (paper.width !== Math.round(width * ratio) || paper.height !== Math.round(height * ratio)) {
-    paper.width = Math.round(width * ratio);
-    paper.height = Math.round(height * ratio);
-    paper.style.width = width + 'px';
-    paper.style.height = height + 'px';
+  $('zoom-box').style.width = Math.max(wrap.clientWidth, Math.floor(width * z)) + 'px';
+  $('zoom-box').style.height = Math.max(wrap.clientHeight, Math.floor(height * z)) + 'px';
+  // 그림판은 보이는 곳만큼만 만든다. 스크롤한 만큼 밀고 배율만큼 키워서 그 자리의 종이를 그린다
+  const dpr = window.devicePixelRatio || 1;
+  const vw = wrap.clientWidth, vh = wrap.clientHeight;
+  if (paper.width !== Math.round(vw * dpr) || paper.height !== Math.round(vh * dpr)) {
+    paper.width = Math.round(vw * dpr);
+    paper.height = Math.round(vh * dpr);
+    paper.style.width = vw + 'px';
+    paper.style.height = vh + 'px';
   }
-  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  const sx = wrap.scrollLeft, sy = wrap.scrollTop;
+  ctx.setTransform(dpr * z, 0, 0, dpr * z, -sx * dpr, -sy * dpr);
+  // 지금 보이는 종이의 범위(종이 좌표)
+  const vx0 = sx / z, vy0 = sy / z, vx1 = (sx + vw) / z, vy1 = (sy + vh) / z;
   ctx.fillStyle = '#fcfcf8';
-  ctx.fillRect(0, 0, width, height);
+  ctx.fillRect(vx0, vy0, vx1 - vx0, vy1 - vy0);
   ctx.strokeStyle = '#dde3ea';
-  ctx.lineWidth = 1;
+  ctx.lineWidth = 1 / z; // 줄여도 키워도 화면에서는 한 줄 굵기
   // 종이 모양(앱과 같은 이름): 줄·좁은 줄·넓은 줄 / 격자·좁은 격자·넓은 격자 / 점 / 빈 페이지
   const kind = state.notes.get(state.current)?.paper || 'lined';
   const hLines = (gap) => {
-    for (let y = gap; y < height; y += gap) (ctx.moveTo(0, y + 0.5), ctx.lineTo(width, y + 0.5));
+    for (let y = Math.max(gap, Math.floor(vy0 / gap) * gap); y < vy1; y += gap) (ctx.moveTo(vx0, y + 0.5), ctx.lineTo(vx1, y + 0.5));
   };
   const vLines = (gap) => {
-    for (let x = gap; x < width; x += gap) (ctx.moveTo(x + 0.5, 0), ctx.lineTo(x + 0.5, height));
+    for (let x = Math.max(gap, Math.floor(vx0 / gap) * gap); x < vx1; x += gap) (ctx.moveTo(x + 0.5, vy0), ctx.lineTo(x + 0.5, vy1));
   };
   ctx.beginPath();
   if (kind === 'lined') hLines(rowH);
@@ -792,7 +801,7 @@ function drawPaper() {
   if (kind === 'dots') {
     ctx.fillStyle = '#b9c2cf';
     const gap = rowH / 2;
-    for (let y = gap; y < height; y += gap) for (let x = gap; x < width; x += gap) ctx.fillRect(x - 1, y - 1, 2, 2);
+    if (z >= 0.4) for (let y = Math.max(gap, Math.floor(vy0 / gap) * gap); y < vy1; y += gap) for (let x = Math.max(gap, Math.floor(vx0 / gap) * gap); x < vx1; x += gap) ctx.fillRect(x - 1, y - 1, 2, 2);
   }
   // 끌어 옮기는 중인 획은 옮겨질 자리에 흐리게 그린다
   const [mdx, mdy] = dragDelta();
@@ -856,7 +865,7 @@ function drawStroke(s) {
 
 // ------------------------------------------------------------------ 펜, 형광펜, 지우개
 function pointOf(e) {
-  const box = paper.getBoundingClientRect(); // 화면에 보이는 크기(확대·축소가 들어가 있다)
+  const box = $('zoom-stage').getBoundingClientRect(); // 종이 전체가 화면에 놓인 자리(확대·축소와 스크롤이 들어가 있다)
   const z = state.zoom;
   return [Math.round(((e.clientX - box.left) / z) * 10) / 10, Math.round(((e.clientY - box.top) / z) * 10) / 10];
 }
@@ -1074,7 +1083,7 @@ $('paper-wrap').addEventListener('drop', (e) => {
   const files = [...(e.dataTransfer?.files || [])].filter((f) => f.type.startsWith('image/'));
   if (!files.length) return;
   e.preventDefault();
-  const box = paper.getBoundingClientRect();
+  const box = $('zoom-stage').getBoundingClientRect();
   files.forEach((f, i) => addImageFile(f, [(e.clientX - box.left) / state.zoom + i * 24, (e.clientY - box.top) / state.zoom + i * 24]));
 });
 $('add-image').onclick = () => $('image-file').click();
@@ -2305,11 +2314,40 @@ function setZoom(next, at) {
   wrap.scrollTop = py * z - fy;
   $('zoom-reset').textContent = Math.round(z * 100) + '%';
 }
+/** 끝 쪽으로 밀고 있으면 종이를 한 화면만큼 더 펼친다. [dx], [dy]는 밀려는 화면 거리다. */
+function growToward(dx, dy) {
+  const wrap = $('paper-wrap');
+  const z = state.zoom;
+  let grown = false;
+  if (dy > 0 && wrap.scrollTop + wrap.clientHeight + dy > wrap.scrollHeight - 80) {
+    state.extent.h = Math.ceil((wrap.scrollHeight + wrap.clientHeight) / z);
+    grown = true;
+  }
+  if (dx > 0 && wrap.scrollLeft + wrap.clientWidth + dx > wrap.scrollWidth - 80) {
+    state.extent.w = Math.ceil((wrap.scrollWidth + wrap.clientWidth) / z);
+    grown = true;
+  }
+  if (grown) drawPaper();
+}
+// 스크롤하면 그 자리의 종이를 다시 그린다. 끝에 가까워지면 미리 펼친다
+{
+  let queued = false;
+  let lastTop = 0, lastLeft = 0;
+  $('paper-wrap').addEventListener('scroll', () => {
+    const wrap = $('paper-wrap');
+    growToward(wrap.scrollLeft - lastLeft, wrap.scrollTop - lastTop);
+    lastLeft = wrap.scrollLeft;
+    lastTop = wrap.scrollTop;
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => ((queued = false), drawPaper()));
+  });
+}
 // Ctrl+휠, 그리고 트랙패드에서 두 손가락을 벌리고 오므리는 동작(브라우저가 Ctrl+휠로 알려 준다)
 $('paper-wrap').addEventListener(
   'wheel',
   (e) => {
-    if (!e.ctrlKey && !e.metaKey) return; // 그냥 휠은 평소처럼 스크롤
+    if (!e.ctrlKey && !e.metaKey) return void growToward(e.shiftKey ? e.deltaY : e.deltaX, e.shiftKey ? 0 : e.deltaY); // 그냥 휠은 평소처럼 스크롤. 끝이면 먼저 펼친다
     e.preventDefault();
     setZoom(state.zoom * Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.01)), [e.clientX, e.clientY]);
   },
@@ -2343,6 +2381,7 @@ $('zoom-reset').onclick = () => setZoom(1);
     if (touches.size !== 2 || !last) return;
     e.stopPropagation();
     const now = read();
+    growToward(last.cx - now.cx, last.cy - now.cy);
     wrap.scrollLeft -= now.cx - last.cx;
     wrap.scrollTop -= now.cy - last.cy;
     if (last.d > 0) setZoom(state.zoom * (now.d / last.d), [now.cx, now.cy]);
