@@ -18,6 +18,18 @@ void main() {
   ParseResult p(String s, {DateTime? at}) => parser.parse(s, now: at ?? now);
 
   group('상대 날짜', () {
+    test('옆 일정 줄의 과목은 이어받지 않는다', () {
+      final lines = <String>['12월 18일 금요일', '10시 데구 기말 시험', '13시 앱 발표'];
+      final prev = <ParseResult>[];
+      late ParseResult last;
+      for (final l in lines) {
+        last = p(l).inheritDate(prev);
+        prev.insert(0, p(l));
+      }
+      expect(last.date, DateTime(2026, 12, 18, 13));
+      expect(last.type, EventType.presentation);
+      expect(last.subject, isNull); // 데이터구조가 아니다
+    });
     test('내일모래(오타)도 모레로 읽는다', () {
       for (final text in <String>['내일모래 시험 2시', '내일 모래 시험 2시', '낼모레 시험 2시', '내일모레 시험 2시']) {
         final r = p(text);

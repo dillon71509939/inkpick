@@ -84,7 +84,9 @@ class ParseResult {
     for (final p in previous) {
       if (++seen > 8) break;
       if (p.isRange) continue;
-      if (nearSubject == null && nearHint == null) {
+      // 과목은 머리말 같은 줄에서만 이어받는다. 그 자체로 일정인 줄("10시 데구 기말 시험")의 과목은
+      // 옆 일정의 것이므로 가져오지 않는다("13시 앱 발표"가 데이터구조 발표가 되지 않게).
+      if (nearSubject == null && nearHint == null && p.type == null) {
         nearSubject = p.subject;
         nearHint = p.subject == null ? p.subjectHint : null;
       }
