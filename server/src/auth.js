@@ -34,7 +34,10 @@ export class Auth {
       issuer: GOOGLE_ISSUERS,
       audience: this.googleClientIds,
     });
-    return { sub: payload.sub, email: payload.email ?? '', name: payload.name ?? '', picture: payload.picture ?? '' };
+    // 구글이 "이 이메일은 본인 것이 확인됐다"고 한 경우에만 이메일을 받는다.
+    // 공유는 이메일로 사람을 구분하므로, 확인되지 않은 이메일을 믿으면 남의 이메일을 내세워 초대받은 노트를 볼 수 있다
+    const email = payload.email_verified === true || payload.email_verified === 'true' ? String(payload.email ?? '') : '';
+    return { sub: payload.sub, email, name: payload.name ?? '', picture: payload.picture ?? '' };
   }
 
   /** 세션 토큰 만들기 */
@@ -49,11 +52,16 @@ export class Auth {
 
   /** 세션 토큰 확인. 맞으면 사용자 번호, 아니면 null */
   async check(token) {
+    return (await this.inspect(token))?.id ?? null;
+  }
+
+  /** 세션 토큰 확인. 맞으면 { id: 사용자 번호, iat: 만든 때(초) }, 아니면 null */
+  async inspect(token) {
     if (!token) return null;
     try {
       const { payload } = await jwtVerify(token, this.key, { algorithms: ['HS256'] });
       const id = Number(payload.sub);
-      return Number.isInteger(id) ? id : null;
+      return Number.isInteger(id) ? { id, iat: Number(payload.iat ?? 0) } : null;
     } catch {
       return null;
     }

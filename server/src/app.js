@@ -20,6 +20,42 @@ import { WebSocketServer } from 'ws';
 import { KINDS, QuotaError, UserLimitError } from './db.js';
 
 const MAX_BODY = 8 * 1024 * 1024; // 요청 하나의 최대 크기
+const MAX_SOCKETS_PER_USER = 8; // 한 사람이 동시에 열어 둘 수 있는 연결 수(기기·창)
+const MAX_SOCKET_MESSAGES_PER_SECOND = 40; // 연결 하나가 1초에 보낼 수 있는 말(커서 위치)
+
+// 1분 동안 받는 요청 수의 한도. 넘으면 429로 거절한다(비밀번호 맞히기·도배·서버 과부하를 막는다).
+//   ip:    로그인 시도와 초대 링크로 들어가기(주소별). 맞혀 보기를 막는다
+//   all:   한 주소에서 오는 전체 요청. 학교처럼 여러 사람이 한 주소를 같이 쓰는 곳을 생각해 넉넉히 잡았다
+//   user:  로그인한 사람의 보통 요청(저장·받기). 같이 쓰며 빠르게 치는 경우까지 넉넉히 잡았다
+//   share: 공유 설정을 바꾸는 요청(초대, 링크, 들어가기, 계정 삭제)
+const RATE = { ip: 30, all: 6000, user: 1200, share: 60 };
+
+/** 모든 응답에 붙이는 보안 머리말 */
+const SECURITY_HEADERS = {
+  'x-content-type-options': 'nosniff', // 파일 종류를 브라우저가 멋대로 짐작하지 못하게
+  'x-frame-options': 'DENY', // 다른 사이트가 이 페이지를 틀 안에 넣어 클릭을 가로채지 못하게
+  'referrer-policy': 'strict-origin-when-cross-origin', // 다른 사이트로 나갈 때 주소의 뒷부분(초대 링크 글자 등)을 넘기지 않는다
+  'cross-origin-opener-policy': 'same-origin-allow-popups', // 구글 로그인 창은 허용
+  'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+  'strict-transport-security': 'max-age=15552000', // 반년 동안 https로만 접속
+};
+
+/**
+ * 웹페이지가 불러올 수 있는 것을 정한다(콘텐츠 보안 정책).
+ * 스크립트는 이 서버의 파일과 구글 로그인 것만 실행된다. 누가 노트 제목이나 이름에 스크립트를 넣어도 실행되지 않는다.
+ */
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self' https://accounts.google.com/gsi/client",
+  "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style",
+  "frame-src https://accounts.google.com/gsi/",
+  "connect-src 'self' wss: https://accounts.google.com/gsi/",
+  "img-src 'self' data: https://*.googleusercontent.com",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
 const MAX_RECORDS = 2000; // 한 번에 보낼 수 있는 레코드 수
 const MAX_RECORD_BYTES = 512 * 1024; // 레코드 하나의 최대 크기
 const ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
@@ -67,8 +103,35 @@ export function validateRecords(records) {
 }
 
 export function createApp({ store, auth, publicDir, devLogin = false, googleClientIds = [], version = 'dev', log = () => {} }) {
+  // 개발용 로그인은 이름만 대면 누구로든 들어갈 수 있다. 구글 로그인이 설정된 서버(운영)에서는 실수로 켜도 무시한다
+  if (devLogin && googleClientIds.length > 0) {
+    log('경고: 구글 로그인이 설정된 서버에서는 DEV_LOGIN을 무시합니다.');
+    devLogin = false;
+  }
   /** 사용자 번호 → 열려 있는 연결들 */
   const sockets = new Map();
+
+  // ---- 요청 수 제한: 열쇠(주소나 사용자)마다 이번 1분 동안 몇 번 왔는지 센다
+  const hits = new Map(); // 열쇠 → { count, resetAt }
+  function limit(key, max) {
+    const now = Date.now();
+    let h = hits.get(key);
+    if (!h || h.resetAt <= now) hits.set(key, (h = { count: 0, resetAt: now + 60_000 }));
+    h.count++;
+    if (h.count > max) {
+      const e = new HttpError(429, '요청이 너무 많습니다. 잠시 뒤에 다시 해 주세요.');
+      e.retryAfter = Math.ceil((h.resetAt - now) / 1000);
+      throw e;
+    }
+  }
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [k, h] of hits) if (h.resetAt <= now) hits.delete(k);
+  }, 60_000);
+  sweep.unref();
+
+  /** 요청을 보낸 주소. Cloudflare 터널 뒤에서는 연결 주소가 터널이므로 Cloudflare가 적어 준 값을 쓴다 */
+  const ipOf = (req) => String(req.headers['cf-connecting-ip'] ?? req.socket.remoteAddress ?? '').slice(0, 64);
 
   /** "주인번호:노트id" → 그 노트를 지금 열어 보고 있는 연결들(누가 보고 있는지, 커서가 어디 있는지 전할 때 쓴다) */
   const rooms = new Map();
@@ -121,6 +184,10 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       return;
     }
     if (m?.type !== 'presence') return;
+    // 1초에 보낼 수 있는 말의 수를 넘으면 버린다(커서 도배)
+    const second = Math.floor(Date.now() / 1000);
+    if (ws.second !== second) (ws.second = second), (ws.count = 0);
+    if (++ws.count > MAX_SOCKET_MESSAGES_PER_SECOND) return;
     const note = typeof m.note === 'string' && ID_RE.test(m.note) ? m.note : null;
     if (note !== ws.roomNote) {
       leaveRoom(ws);
@@ -128,6 +195,7 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       if (!access) return; // 볼 수 없는 노트의 방에는 들어가지 못한다
       ws.room = `${access.ownerId}:${note}`;
       ws.roomNote = note;
+      if (access.role !== 'owner') store.markSeen(ws.userId, access.ownerId, note); // 초대받은 노트를 열어 봤다
       let set = rooms.get(ws.room);
       if (!set) rooms.set(ws.room, (set = new Set()));
       // 먼저 와 있던 사람들을 새로 온 사람에게 알려 준다
@@ -160,16 +228,21 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       chunks.push(chunk);
     }
     if (size === 0) return {};
+    let body;
     try {
-      return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     } catch {
       throw new HttpError(400, 'JSON이 아닙니다.');
     }
+    // 객체가 아닌 것(null, 숫자, 배열)을 보내 서버 코드를 넘어뜨리지 못하게
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'JSON 객체를 보내야 합니다.');
+    return body;
   }
 
   function send(res, status, body) {
     const text = JSON.stringify(body);
     res.writeHead(status, {
+      ...SECURITY_HEADERS,
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
       'content-length': Buffer.byteLength(text),
@@ -181,9 +254,11 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
   async function requireUser(req) {
     const header = req.headers.authorization ?? '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-    const userId = await auth.check(token);
-    const user = userId == null ? null : store.user(userId);
-    if (!user) throw new HttpError(401, '로그인이 필요합니다.');
+    const session = await auth.inspect(token);
+    const user = session == null ? null : store.user(session.id);
+    // "모든 기기에서 로그아웃"을 누른 뒤에는 그 전에 만든 토큰을 받지 않는다
+    if (!user || session.iat < (user.valid_after ?? 0)) throw new HttpError(401, '로그인이 필요합니다.');
+    limit(`user:${user.id}`, RATE.user);
     return user;
   }
 
@@ -191,6 +266,10 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
 
   async function api(req, res, url) {
     const route = `${req.method} ${url.pathname}`;
+    const ip = ipOf(req);
+    limit(`all:${ip}`, RATE.all); // 한 주소에서 오는 전체 요청
+    // 로그인 시도와 초대 링크로 들어가기는 주소별로 더 빡빡하게(맞혀 보기 방지)
+    if (url.pathname.startsWith('/api/auth/') || url.pathname === '/api/join') limit(`ip:${ip}`, RATE.ip);
 
     // version: 지금 돌고 있는 서버가 어느 커밋으로 만든 것인지. 새 버전이 실제로 올라갔는지 볼 때 쓴다
     if (route === 'GET /api/health') return send(res, 200, { ok: true, version });
@@ -303,6 +382,7 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
     const noteRoute = /^\/api\/notes\/([A-Za-z0-9_.:-]{1,80})\/(share|members)$/.exec(url.pathname);
     if (noteRoute) {
       const user = await requireUser(req);
+      if (req.method !== 'GET') limit(`share:${user.id}`, RATE.share);
       const [, noteId, what] = noteRoute;
       const access = store.access(user.id, noteId);
       if (!access) throw new HttpError(404, '없는 노트이거나 볼 수 없는 노트입니다.');
@@ -376,6 +456,7 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
     // 초대 링크로 들어가기. 로그인한 사람만, 링크가 켜져 있을 때만
     if (route === 'POST /api/join') {
       const user = await requireUser(req);
+      limit(`share:${user.id}`, RATE.share);
       const { token } = await readJson(req);
       const share = typeof token === 'string' && token.length >= 16 ? store.shareByToken(token) : null;
       if (!share || !share.link_on || !store.ownsNote(share.owner_id, share.note_id)) {
@@ -404,8 +485,19 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
     }
 
     // 계정 삭제: 서버에 있는 이 사람의 모든 것을 지운다. 실수로 부르지 않게 본인 이메일을 같이 보내야 한다
+    // 모든 기기에서 로그아웃: 지금까지 만든 토큰을 모두 못 쓰게 한다(폰을 잃어버렸을 때)
+    if (route === 'POST /api/logout-all') {
+      const user = await requireUser(req);
+      limit(`share:${user.id}`, RATE.share);
+      store.invalidateSessions(user.id, Math.floor(Date.now() / 1000) + 1);
+      for (const ws of sockets.get(user.id) ?? []) ws.close(4001, 'signed out');
+      sockets.delete(user.id);
+      return send(res, 200, { ok: true });
+    }
+
     if (route === 'DELETE /api/me') {
       const user = await requireUser(req);
+      limit(`share:${user.id}`, RATE.share);
       const { confirm } = await readJson(req);
       if (String(confirm ?? '') !== (user.email || user.name)) {
         throw new HttpError(400, '확인용 이메일이 맞지 않습니다.');
@@ -440,7 +532,13 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
 
   async function staticFile(req, res, url) {
     if (!publicDir || (req.method !== 'GET' && req.method !== 'HEAD')) throw new HttpError(404, '없는 주소입니다.');
-    let rel = decodeURIComponent(url.pathname);
+    let rel;
+    try {
+      rel = decodeURIComponent(url.pathname);
+    } catch {
+      throw new HttpError(404, '없는 주소입니다.'); // 깨진 주소
+    }
+    if (rel.includes('\0')) throw new HttpError(404, '없는 주소입니다.');
     if (rel.endsWith('/')) rel += 'index.html';
     const file = path.join(publicDir, path.normalize(rel));
     if (!file.startsWith(path.resolve(publicDir) + path.sep)) throw new HttpError(404, '없는 주소입니다.'); // 폴더 밖으로 나가지 못하게
@@ -450,10 +548,11 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       const isPage = path.extname(file) === '.html';
       if (isPage) body = Buffer.from(await withVersions(body.toString('utf8')));
       res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        ...(isPage ? { 'content-security-policy': CSP } : {}),
         'content-type': MIME[path.extname(file)] ?? 'application/octet-stream',
         // 페이지는 매번 새로 받고, 지문이 붙은 파일(?v=…)은 내용이 바뀌면 주소가 바뀌니 오래 보관해도 된다
         'cache-control': isPage ? 'no-store' : url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'no-cache',
-        'x-content-type-options': 'nosniff',
       });
       res.end(req.method === 'HEAD' ? undefined : body);
     } catch {
@@ -470,6 +569,7 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       // 507: 저장 공간 부족, 403: 가입 인원 초과
       const status = e instanceof HttpError ? e.status : e instanceof QuotaError ? 507 : e instanceof UserLimitError ? 403 : 500;
       if (status === 500) log('오류:', e);
+      if (status === 429 && !res.headersSent) res.setHeader('retry-after', String(e.retryAfter ?? 60));
       if (!res.headersSent) send(res, status, { error: status === 500 ? '서버 오류입니다.' : e.message });
       else res.end();
     }
@@ -488,6 +588,12 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
     wss.handleUpgrade(req, socket, head, (ws) => {
       let set = sockets.get(userId);
       if (!set) sockets.set(userId, (set = new Set()));
+      // 한 사람이 연결을 끝없이 열어 서버 메모리를 채우지 못하게: 한도를 넘으면 가장 오래된 것을 닫는다
+      while (set.size >= MAX_SOCKETS_PER_USER) {
+        const oldest = set.values().next().value;
+        set.delete(oldest);
+        oldest.close(4002, 'too many connections');
+      }
       set.add(ws);
       ws.isAlive = true;
       ws.userId = userId;

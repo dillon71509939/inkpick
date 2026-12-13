@@ -16,6 +16,11 @@ services:
     container_name: inkpick-server
     restart: unless-stopped
     env_file: .env
+    # 서버가 뚫렸을 때 피해를 줄이는 설정: 권한을 더 얻지 못하게 하고, 메모리와 프로세스 수에 한도를 둔다
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 200
     volumes:
       - ./data:/data          # 노트가 들어 있는 DB 파일. 이 폴더를 백업하면 된다
     networks:

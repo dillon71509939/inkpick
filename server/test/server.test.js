@@ -554,3 +554,98 @@ test('계정을 지우면 공유한 것과 공유받은 것이 모두 끊긴다'
     assert.equal((await pullAs(s, again)).records.length, 0);
   });
 });
+
+// ---------------------------------------------------------------------------- 보안
+test('보안 머리말: 페이지에는 콘텐츠 보안 정책이, 모든 응답에는 기본 머리말이 붙는다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'inkpick-'));
+  const s = await start(path.join(dir, 'db.sqlite'), { publicDir: new URL('../public', import.meta.url).pathname });
+  try {
+    const page = await fetch(s.base + '/');
+    assert.match(page.headers.get('content-security-policy'), /script-src 'self' https:\/\/accounts\.google\.com\/gsi\/client/);
+    assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+    assert.equal(page.headers.get('x-frame-options'), 'DENY');
+    assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
+    const api = await fetch(s.base + '/api/health');
+    assert.equal(api.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(api.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+    // 폴더 밖의 파일과 깨진 주소는 없는 주소다
+    assert.equal((await fetch(s.base + '/..%2f..%2fpackage.json')).status, 404);
+    assert.equal((await fetch(s.base + '/%E0%A4%A')).status, 404);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('요청 수 제한: 로그인 시도를 1분에 30번 넘게 하면 거절한다', async () => {
+  await withServer(async (s) => {
+    let last;
+    for (let i = 0; i < 31; i++) last = await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'bad-token-that-is-long-enough' } });
+    assert.equal(last.status, 429);
+    assert.match(last.json.error, /요청이 너무 많습니다/);
+    // 다른 주소(Cloudflare가 알려 준 값)에서 온 것은 따로 센다
+    const other = await fetch(s.base + '/api/auth/google', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.9' },
+      body: JSON.stringify({ idToken: 'bad-token-that-is-long-enough' }),
+    });
+    assert.equal(other.status, 401);
+  });
+});
+
+test('객체가 아닌 JSON을 보내도 서버가 넘어지지 않는다', async () => {
+  await withServer(async (s) => {
+    const ann = await login(s.base, 'ann');
+    for (const body of ['null', '3', '[]', '"x"']) {
+      const r = await fetch(s.base + '/api/join', { method: 'POST', headers: { authorization: 'Bearer ' + ann, 'content-type': 'application/json' }, body });
+      assert.equal(r.status, 400);
+    }
+  });
+});
+
+test('모든 기기에서 로그아웃: 그 전에 만든 토큰은 못 쓰고, 다시 로그인하면 된다', async () => {
+  await withServer(async (s) => {
+    const old = await login(s.base, 'ann');
+    await pushAs(s, old, [noteRec('n1')]);
+    assert.equal((await call(s.base, 'POST', '/api/logout-all', { token: old })).status, 200);
+    assert.equal((await call(s.base, 'GET', '/api/me', { token: old })).status, 401);
+    await new Promise((r) => setTimeout(r, 2100)); // 토큰의 시각은 초 단위다
+    const fresh = await login(s.base, 'ann');
+    assert.equal((await pullAs(s, fresh)).records.length, 1); // 노트는 그대로
+  });
+});
+
+test('이메일 초대로는 상대가 가입했는지, 이름이 무엇인지 알 수 없다(노트를 열어 본 뒤에만 보인다)', async () => {
+  await withServer(async (s) => {
+    const ann = await login(s.base, 'ann');
+    const bob = await login(s.base, 'bob'); // bob은 이미 가입해 있다
+    await pushAs(s, ann, [noteRec('n1')]);
+    const invited = (await call(s.base, 'POST', '/api/notes/n1/members', { token: ann, body: { email: 'bob@example.com' } })).json;
+    assert.deepEqual(invited.members, [{ email: 'bob@example.com', name: '', role: 'edit', via: 'invite', joined: false }]);
+    // bob이 노트를 열어 보면(같이 보는 사람으로 들어오면) 그때부터 이름이 보인다
+    const b = await openSocket(s.base, bob);
+    await b.next();
+    b.ws.send(JSON.stringify({ type: 'presence', note: 'n1' }));
+    await new Promise((r) => setTimeout(r, 80));
+    const after = (await call(s.base, 'GET', '/api/notes/n1/share', { token: ann })).json;
+    assert.deepEqual(after.members, [{ email: 'bob@example.com', name: 'bob', role: 'edit', via: 'invite', joined: true }]);
+    b.ws.close();
+  });
+});
+
+test('구글이 확인하지 않은 이메일은 받지 않는다', async () => {
+  const { Auth } = await import('../src/auth.js');
+  const { SignJWT, generateKeyPair, exportJWK } = await import('jose');
+  // 구글인 척하는 서명 키를 만들어, 서버가 구글의 공개 키 대신 이것을 보게 한다
+  const { publicKey, privateKey } = await generateKeyPair('RS256');
+  const jwk = { ...(await exportJWK(publicKey)), kid: 'k1', alg: 'RS256', use: 'sig' };
+  const auth = new Auth({ secret: 'x'.repeat(40), googleClientIds: ['client-1'] });
+  auth.jwks = async () => (await import('jose')).importJWK(jwk, 'RS256');
+  const token = (claims, aud = 'client-1') =>
+    new SignJWT(claims).setProtectedHeader({ alg: 'RS256', kid: 'k1' }).setIssuer('https://accounts.google.com').setAudience(aud).setSubject('g-1').setIssuedAt().setExpirationTime('5m').sign(privateKey);
+  assert.equal((await auth.verifyGoogle(await token({ email: 'a@example.com', email_verified: true }))).email, 'a@example.com');
+  assert.equal((await auth.verifyGoogle(await token({ email: 'victim@example.com', email_verified: false }))).email, '');
+  assert.equal((await auth.verifyGoogle(await token({ email: 'victim@example.com' }))).email, '');
+  // 다른 서비스용으로 발급된 토큰은 받지 않는다
+  await assert.rejects(async () => auth.verifyGoogle(await token({ email: 'a@example.com', email_verified: true }, 'someone-else')));
+});

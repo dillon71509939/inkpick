@@ -251,7 +251,7 @@ class _ShareSheetState extends State<_ShareSheet> {
                   dense: true,
                   title: Text(m.name.isNotEmpty ? m.name : m.email),
                   subtitle: Text(
-                    '${m.email}${m.joined ? '' : ' · 아직 로그인한 적 없음'}'
+                    '${m.email}${m.joined ? '' : ' · 아직 열어 보지 않음'}'
                     '${info.isOwner ? '' : ' · ${m.role == 'view' ? '보기만' : '편집'}'}',
                   ),
                   trailing: !info.isOwner

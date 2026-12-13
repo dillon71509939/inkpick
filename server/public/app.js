@@ -943,7 +943,7 @@ function renderShare(info) {
   $('members').replaceChildren(
     row(info.owner.name || info.owner.email, `${info.owner.email} · 주인`),
     ...info.members.map((m) => {
-      const sub = `${m.email}${m.email === me ? ' (나)' : ''}${m.joined ? '' : ' · 아직 로그인한 적 없음'}`;
+      const sub = `${m.email}${m.email === me ? ' (나)' : ''}${m.joined ? '' : ' · 아직 열어 보지 않음'}`;
       if (!owner) return row(m.name || m.email, `${sub} · ${m.role === 'view' ? '보기만' : '편집'}`);
       const role = document.createElement('select');
       role.setAttribute('aria-label', `${m.email}의 권한`);
@@ -1129,6 +1129,15 @@ $('theme').onchange = (e) => {
   applyTheme(e.target.value);
 };
 $('logout').onclick = logout;
+$('logout-all').onclick = async () => {
+  if (!confirm('앱과 다른 브라우저를 포함해 모든 기기에서 로그아웃할까요? 노트는 지워지지 않습니다.')) return;
+  try {
+    await api('POST', '/api/logout-all');
+    logout();
+  } catch (e) {
+    alert(`로그아웃하지 못했습니다: ${e.message}`);
+  }
+};
 $('delete-account').onclick = async () => {
   const email = state.user?.email || state.user?.name || '';
   const typed = prompt(`서버에 있는 노트와 계정 정보를 모두 지웁니다. 되돌릴 수 없습니다.\n계속하려면 이메일을 그대로 입력하세요:\n${email}`);

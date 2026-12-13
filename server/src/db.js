@@ -11,6 +11,8 @@ export const KINDS = new Set(['note', 'stroke', 'line', 'folder', 'event', 'slot
 
 /** 한 노트를 같이 쓸 수 있는 사람 수(주인 제외) */
 export const MAX_MEMBERS = 20;
+/** 한 사람이 공유받을 수 있는 노트 수(모르는 사람이 초대를 마구 보내 목록을 채우는 것을 막는다) */
+export const MAX_MEMBERSHIPS = 200;
 
 /**
  * 두 사람이 같은 글 줄을 동시에 고쳤을 때 합친다(3방향 병합).
@@ -102,6 +104,13 @@ export function openDb(path, limits = {}) {
     CREATE TABLE IF NOT EXISTS counter (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
     INSERT OR IGNORE INTO counter(name, value) VALUES ('seq', 0);
   `);
+  // 나중에 추가된 열: 예전 DB 파일에는 없으므로 없을 때만 붙인다
+  const addColumn = (table, column, definition) => {
+    const has = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
+    if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  };
+  addColumn('user', 'valid_after', 'INTEGER NOT NULL DEFAULT 0'); // 이 시각(초)보다 먼저 만든 로그인 토큰은 받지 않는다
+  addColumn('member', 'seen', 'INTEGER NOT NULL DEFAULT 0'); // 초대받은 사람이 노트를 실제로 열어 봤는가
   return new Store(db, limits);
 }
 
@@ -133,6 +142,9 @@ export class Store {
       usage: db.prepare('SELECT bytes FROM usage WHERE owner_id = ?'),
       usageScan: db.prepare('SELECT COALESCE(SUM(LENGTH(data)), 0) AS bytes FROM record WHERE owner_id = ? AND deleted = 0'),
       setUsage: db.prepare('INSERT INTO usage(owner_id, bytes) VALUES (?, ?) ON CONFLICT(owner_id) DO UPDATE SET bytes = excluded.bytes'),
+      setValidAfter: db.prepare('UPDATE user SET valid_after = ? WHERE id = ?'),
+      markSeen: db.prepare('UPDATE member SET seen = 1 WHERE owner_id = ? AND note_id = ? AND email = ? AND seen = 0'),
+      membershipCount: db.prepare('SELECT COUNT(*) AS n FROM member WHERE email = ?'),
       // 내 것 + 나와 공유된 노트의 레코드(노트 자체, 그 노트의 획과 줄)
       since: db.prepare(`
         SELECT r.* FROM record r
@@ -155,7 +167,7 @@ export class Store {
       membershipsOf: db.prepare('SELECT * FROM member WHERE email = ? ORDER BY added_at'),
       membershipFor: db.prepare('SELECT * FROM member WHERE email = ? AND note_id = ? ORDER BY added_at LIMIT 1'),
       putMember: db.prepare(`
-        INSERT INTO member(owner_id, note_id, email, role, via, added_at) VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO member(owner_id, note_id, email, role, via, added_at, seen) VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(owner_id, note_id, email) DO UPDATE SET role = excluded.role`),
       dropMember: db.prepare('DELETE FROM member WHERE owner_id = ? AND note_id = ? AND email = ?'),
       sharedByMe: db.prepare(`
@@ -233,9 +245,11 @@ export class Store {
     const s = this.q.share.get(ownerId, noteId);
     return {
       link: { on: !!s?.link_on, role: s?.link_role ?? 'edit', token: s?.token ?? '' },
+      // 이름은 그 사람이 노트를 실제로 열어 본 뒤에만 보여 준다.
+      // 그러지 않으면 아무 이메일이나 초대해 보고 "가입했는지, 이름이 무엇인지"를 알아낼 수 있다
       members: this.q.members.all(ownerId, noteId).map((m) => {
-        const u = this.q.userByEmail.get(m.email);
-        return { email: m.email, name: u?.name ?? '', role: m.role, via: m.via, joined: !!u };
+        const u = m.seen ? this.q.userByEmail.get(m.email) : null;
+        return { email: m.email, name: u?.name ?? '', role: m.role, via: m.via, joined: !!m.seen };
       }),
     };
   }
@@ -263,7 +277,11 @@ export class Store {
       if (!had && this.q.members.all(ownerId, noteId).length >= MAX_MEMBERS) {
         throw new Error(`한 노트는 ${MAX_MEMBERS}명까지 같이 쓸 수 있습니다.`);
       }
-      this.q.putMember.run(ownerId, noteId, clean, role === 'view' ? 'view' : 'edit', via, Date.now());
+      if (!had && this.q.membershipCount.get(clean).n >= MAX_MEMBERSHIPS) {
+        throw new Error('그 사람은 이미 너무 많은 노트를 공유받고 있습니다.');
+      }
+      // 링크로 들어온 사람은 스스로 들어온 것이니 바로 "열어 봤다"로 친다
+      this.q.putMember.run(ownerId, noteId, clean, role === 'view' ? 'view' : 'edit', via, Date.now(), via === 'link' ? 1 : 0);
       if (!this.q.share.get(ownerId, noteId)) this.q.putShare.run(ownerId, noteId, '', 0, 'edit');
       if (!had) this.resequence(ownerId, noteId);
       this.db.exec('COMMIT');
@@ -272,6 +290,17 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw e;
     }
+  }
+
+  /** 초대받은 사람이 노트를 실제로 열어 봤다고 적는다(그때부터 주인에게 이름이 보인다). */
+  markSeen(userId, ownerId, noteId) {
+    const email = this.emailOf(userId);
+    if (email) this.q.markSeen.run(ownerId, noteId, email);
+  }
+
+  /** 이 사람의 지금까지의 로그인을 모두 무효로 한다(기기를 잃어버렸을 때). [now]는 초 단위 시각. */
+  invalidateSessions(userId, now) {
+    this.q.setValidAfter.run(now, userId);
   }
 
   removeMember(ownerId, noteId, email) {
