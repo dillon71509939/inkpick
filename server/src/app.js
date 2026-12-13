@@ -247,6 +247,9 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       const touched = new Map(); // "주인:노트" → [주인, 노트]  (알릴 사람을 찾을 때 쓴다)
       const refused = [];
       const accessCache = new Map();
+      // 같이 쓰는 사람이 노트를 통째로 지우려는 묶음: 노트 삭제와 함께 온 그 노트의 획·줄 삭제도 받지 않는다
+      // (공유를 모르는 예전 앱에서 공유받은 노트를 지우면 주인의 내용이 지워질 수 있어서 막는다)
+      const wiping = new Set(body.records.filter((r) => r.kind === 'note' && r.deleted).map((r) => r.id));
       for (const r of body.records) {
         const noteId = r.kind === 'note' ? r.id : r.kind === 'stroke' || r.kind === 'line' ? (r.noteId ?? null) : null;
         let ownerId = user.id;
@@ -256,7 +259,7 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
           const access = accessCache.get(noteId);
           if (access && access.role !== 'owner') {
             // 보기 권한이면 받지 않는다. 같이 쓰는 사람은 노트를 지우거나 주인의 정리 방식을 바꿀 수 없다
-            if (access.role === 'view' || (r.kind === 'note' && r.deleted)) {
+            if (access.role === 'view' || (r.deleted && wiping.has(noteId))) {
               refused.push({ kind: r.kind, id: r.id });
               continue;
             }

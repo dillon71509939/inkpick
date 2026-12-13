@@ -408,6 +408,11 @@ test('공유(링크): 링크로 들어온 사람이 예전 내용까지 받고, 
     // bob은 노트를 지울 수 없다. 자기 노트는 그대로 자기 자리에 저장된다
     const del = await pushAs(s, bob, [{ kind: 'note', id: 'n1', deleted: true }, noteRec('mine')]);
     assert.deepEqual(del.json.refused, [{ kind: 'note', id: 'n1' }]);
+    // 노트 삭제와 함께 온 획 삭제도 받지 않는다. 그냥 지우개로 지운 것(획만 삭제)은 받는다
+    await pushAs(s, bob, [{ kind: 'note', id: 'n1', deleted: true }, { kind: 'stroke', id: 's1', noteId: 'n1', deleted: true }]);
+    assert.ok((await pullAs(s, ann)).records.some((r) => r.id === 's1' && !r.deleted));
+    await pushAs(s, bob, [{ kind: 'stroke', id: 's2', noteId: 'n1', deleted: true }]);
+    assert.ok((await pullAs(s, ann)).records.some((r) => r.id === 's2' && r.deleted));
     assert.ok((await pullAs(s, ann)).records.some((r) => r.kind === 'note' && r.id === 'n1' && !r.deleted));
     assert.equal((await pullAs(s, ann)).records.some((r) => r.id === 'mine'), false);
 
