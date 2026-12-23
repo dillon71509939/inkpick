@@ -11,6 +11,7 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:record/record.dart';
 import 'package:sqflite/sqflite.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../db/app_database.dart';
 import '../models/models.dart';
@@ -123,6 +124,13 @@ class RecService {
   }
 
   // ------------------------------------------------------------ 녹음
+  /// 녹음하는 동안에는 화면이 저절로 꺼지지 않게 한다(화면이 꺼지면 안드로이드가 마이크를 막아 녹음이 끊긴다).
+  void _keepAwake(bool on) {
+    (on ? WakelockPlus.enable() : WakelockPlus.disable()).catchError((Object e) {
+      debugPrint('화면 켜 두기 실패: $e');
+    });
+  }
+
   /// 녹음을 시작한다. 안 되면 이유를 돌려준다(되면 null).
   Future<String?> start(String noteUid) async {
     if (recording) return '이미 녹음하고 있습니다.';
@@ -140,6 +148,7 @@ class RecService {
       final at = DateTime.now().millisecondsSinceEpoch;
       live.value = RecLive(id, noteUid, at, path);
       elapsed.value = 0;
+      _keepAwake(true);
       _tick?.cancel();
       _tick = Timer.periodic(const Duration(milliseconds: 500), (Timer _) {
         final l = live.value;
@@ -160,6 +169,7 @@ class RecService {
     if (l == null) return null;
     live.value = null;
     _tick?.cancel();
+    _keepAwake(false);
     final dur = DateTime.now().millisecondsSinceEpoch - l.at;
     try {
       await _recorder?.stop();
@@ -196,6 +206,7 @@ class RecService {
     if (l == null) return;
     live.value = null;
     _tick?.cancel();
+    _keepAwake(false);
     try {
       await _recorder?.stop();
       final f = File(l.path);

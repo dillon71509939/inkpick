@@ -50,7 +50,7 @@ const server = createApp({
   adminEmails,
   llm,
   llmDaily: number(process.env.LLM_DAILY, 300),
-  appRelease: { repo: process.env.APP_RELEASE_REPO ?? 'dillon71509939/inkpick' },
+  appRelease: { repo: process.env.APP_RELEASE_REPO ?? 'dillon71509939/inkpick', token: process.env.APP_RELEASE_TOKEN ?? '' },
   publicDir: path.join(here, '..', 'public'),
   log: (...a) => console.log(new Date().toISOString(), ...a),
 });

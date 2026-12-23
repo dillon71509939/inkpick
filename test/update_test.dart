@@ -29,6 +29,13 @@ void main() {
       expect(isTrustedDownloadHost('objects.githubusercontent.com'), isTrue);
       expect(isTrustedDownloadHost('githubusercontent.com.evil.example'), isFalse);
       expect(megabytes(112130236), '107MB');
+      // 비공개 저장소: 우리 서버의 정해진 주소
+      expect(isTrustedApkUrl('/api/app/apk/1.12.1'), isTrue);
+      expect(isTrustedApkUrl('/api/app/apk/../../x'), isFalse);
+      expect(isTrustedApkUrl('//evil.example/api/app/apk/1.12.1'), isFalse);
+      expect(resolveApkUrl('/api/app/apk/1.12.1', 'https://memo.eskr.co.kr').toString(), 'https://memo.eskr.co.kr/api/app/apk/1.12.1');
+      expect(isTrustedDownloadHost('memo.eskr.co.kr', server: 'memo.eskr.co.kr'), isTrue);
+      expect(isTrustedDownloadHost('memo.eskr.co.kr'), isFalse);
     });
 
     test('앱 안의 버전이 pubspec과 같다', () {

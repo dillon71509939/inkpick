@@ -13,6 +13,8 @@
 //   그 밖의 주소            public 폴더의 웹페이지
 //
 // 공유한 노트의 레코드는 계속 주인의 것으로 저장된다. 같이 쓰는 사람이 보낸 레코드는 서버가 주인의 자리에 넣는다.
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import http from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
@@ -142,7 +144,7 @@ export function createApp({
   adminEmails = [], // 관리자 화면을 볼 수 있는 계정
   llm = null, // 사용자를 대신해 AI를 부르는 호출기(없으면 기능 꺼짐). src/llm.js
   llmDaily = 300, // 한 사람이 하루에 부를 수 있는 횟수
-  appRelease = {}, // { repo: 'owner/name' } 앱의 새 버전을 알려 줄 때 볼 깃허브 저장소
+  appRelease = {}, // { repo: 'owner/name', token? } 앱의 새 버전을 알려 줄 때 볼 깃허브 저장소. token이 있으면(비공개 저장소) 설치 파일을 서버가 받아서 건넨다
   fetchImpl = fetch,
 }) {
   const sttMonthly = (sttLimits.monthlyMinutes ?? 180) * 60;
@@ -327,6 +329,10 @@ export function createApp({
 
   // 앱의 최신 버전. 깃허브에 너무 자주 묻지 않게 10분 동안 기억해 둔다(못 읽으면 지난 답을 준다)
   const releaseRepo = /^[\w.-]+\/[\w.-]+$/.test(appRelease.repo ?? '') ? appRelease.repo : '';
+  const releaseToken = String(appRelease.token ?? '').trim();
+  const ghHeaders = { 'user-agent': 'inkpick-server', ...(releaseToken ? { authorization: `Bearer ${releaseToken}` } : {}) };
+  let appAssetId = 0; // 설치 파일의 깃허브 번호(서버가 대신 받아 건넬 때 쓴다)
+  let apkStreams = 0; // 지금 건네고 있는 수
   let appLatest = { version: '', url: '', size: 0, notes: '' };
   let appLatestAt = 0;
   let appLatestBusy = null;
@@ -336,7 +342,7 @@ export function createApp({
     appLatestBusy ??= (async () => {
       try {
         const r = await fetchImpl(`https://api.github.com/repos/${releaseRepo}/releases/latest`, {
-          headers: { accept: 'application/vnd.github+json', 'user-agent': 'inkpick-server' },
+          headers: { accept: 'application/vnd.github+json', ...ghHeaders },
           signal: AbortSignal.timeout(8000),
         });
         if (r.ok) {
@@ -346,7 +352,10 @@ export function createApp({
           // 받는 주소는 이 저장소의 릴리스 파일일 때만 알려 준다
           const okUrl = apk && String(apk.browser_download_url).startsWith(`https://github.com/${releaseRepo}/releases/download/`);
           if (/^\d+\.\d+\.\d+$/.test(version) && okUrl) {
-            appLatest = { version, url: apk.browser_download_url, size: Number(apk.size) || 0, notes: String(j.body ?? '').slice(0, 600) };
+            appAssetId = Number(apk.id) || 0;
+            // 비공개 저장소면 앱이 깃허브에서 직접 받을 수 없으므로 이 서버의 주소를 알려 준다
+            const url = releaseToken && appAssetId ? `/api/app/apk/${version}` : apk.browser_download_url;
+            appLatest = { version, url, size: Number(apk.size) || 0, notes: String(j.body ?? '').slice(0, 600) };
           }
         }
       } catch {
@@ -429,6 +438,39 @@ export function createApp({
 
     // 앱이 "새 버전이 나왔나"를 묻는다. 깃허브의 최신 릴리스를 10분에 한 번만 읽어 두고 알려 준다
     if (route === 'GET /api/app/latest') return send(res, 200, await latestApp());
+
+    // 비공개 저장소일 때: 설치 파일을 서버가 깃허브에서 받아 그대로 흘려 준다(서버에 저장하지 않는다)
+    const apkRoute = /^\/api\/app\/apk\/(\d+\.\d+\.\d+)$/.exec(url.pathname);
+    if (apkRoute && req.method === 'GET') {
+      if (!releaseToken) throw new HttpError(404, '없는 주소입니다.');
+      limit(`apk:${ip}`, 6);
+      const latest = await latestApp();
+      if (apkRoute[1] !== latest.version || !appAssetId) throw new HttpError(404, '그 버전의 설치 파일이 없습니다.');
+      if (apkStreams >= 4) throw new HttpError(503, '지금 받는 사람이 많습니다. 잠시 뒤에 다시 해 주세요.');
+      apkStreams++;
+      try {
+        const r = await fetchImpl(`https://api.github.com/repos/${releaseRepo}/releases/assets/${appAssetId}`, {
+          headers: { accept: 'application/octet-stream', ...ghHeaders },
+          signal: AbortSignal.timeout(15 * 60_000),
+        });
+        if (!r.ok || !r.body) throw new HttpError(502, '설치 파일을 가져오지 못했습니다.');
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'content-type': 'application/vnd.android.package-archive',
+          'content-disposition': `attachment; filename="inkpick-v${latest.version}.apk"`,
+          ...(latest.size ? { 'content-length': String(latest.size) } : {}),
+          'cache-control': 'no-store',
+        });
+        await pipeline(Readable.fromWeb(r.body), res);
+      } catch (e) {
+        if (e instanceof HttpError) throw e;
+        if (!res.headersSent) throw new HttpError(502, '설치 파일을 가져오지 못했습니다.');
+        res.destroy(); // 보내던 중에 끊겼다
+      } finally {
+        apkStreams--;
+      }
+      return;
+    }
 
     // 웹페이지가 구글 로그인 버튼을 그리는 데 필요한 값(비밀이 아니다)
     if (route === 'GET /api/config') return send(res, 200, { googleClientId: googleClientIds[0] ?? '', devLogin });

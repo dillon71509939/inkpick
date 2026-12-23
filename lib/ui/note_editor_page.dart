@@ -1908,15 +1908,6 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
           ),
           actions: [
             ..._buildPeerAvatars(),
-            if (SyncService.instance.signedIn)
-              IconButton(
-                tooltip: '공유',
-                icon: Icon(
-                  SyncService.instance.isShared(_note.uid) ? Icons.group : Icons.person_add_alt_1_outlined,
-                  color: SyncService.instance.isShared(_note.uid) ? kPrimaryFg : null,
-                ),
-                onPressed: _loaded && !_closing ? _openShare : null,
-              ),
             ValueListenableBuilder<RecLive?>(
               valueListenable: RecService.instance.live,
               builder: (BuildContext ctx, RecLive? live, Widget? _) => IconButton(
@@ -1931,19 +1922,49 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
               ),
             ),
             IconButton(
-              tooltip: _note.favorite ? '즐겨찾기 해제' : '즐겨찾기',
-              icon: Icon(_note.favorite ? Icons.star : Icons.star_border, color: _note.favorite ? kStar : null),
-              onPressed: _loaded && !_closing
-                  ? () {
-                      setState(() => _note.favorite = !_note.favorite);
-                      _scheduleAutosave();
-                    }
-                  : null,
-            ),
-            IconButton(
               tooltip: _docView ? '필기로 돌아가기' : '문서로 보기',
               icon: Icon(_docView ? Icons.draw_outlined : Icons.article_outlined),
               onPressed: _loaded && !_closing ? _toggleView : null,
+            ),
+            // 덜 자주 쓰는 것은 메뉴로 모아 좁은 화면에서도 제목이 보이게 한다
+            PopupMenuButton<String>(
+              tooltip: '더 보기',
+              enabled: _loaded && !_closing,
+              icon: Icon(
+                SyncService.instance.isShared(_note.uid) ? Icons.group : Icons.more_vert,
+                color: SyncService.instance.isShared(_note.uid) ? kPrimaryFg : null,
+              ),
+              onSelected: (String v) {
+                if (v == 'share') _openShare();
+                if (v == 'rename') _renameNote();
+                if (v == 'fav') {
+                  setState(() => _note.favorite = !_note.favorite);
+                  _scheduleAutosave();
+                }
+              },
+              itemBuilder: (BuildContext ctx) => <PopupMenuEntry<String>>[
+                if (SyncService.instance.signedIn)
+                  PopupMenuItem<String>(
+                    value: 'share',
+                    child: ListTile(
+                      leading: Icon(SyncService.instance.isShared(_note.uid) ? Icons.group : Icons.person_add_alt_1_outlined),
+                      title: Text(SyncService.instance.isShared(_note.uid) ? '공유 중 · 관리' : '공유'),
+                      dense: true,
+                    ),
+                  ),
+                PopupMenuItem<String>(
+                  value: 'fav',
+                  child: ListTile(
+                    leading: Icon(_note.favorite ? Icons.star : Icons.star_border, color: _note.favorite ? kStar : null),
+                    title: Text(_note.favorite ? '즐겨찾기 해제' : '즐겨찾기'),
+                    dense: true,
+                  ),
+                ),
+                PopupMenuItem<String>(
+                  value: 'rename',
+                  child: ListTile(leading: Icon(Icons.edit_outlined), title: Text('이름 바꾸기'), dense: true),
+                ),
+              ],
             ),
             Padding(
               padding: EdgeInsets.only(right: 8),

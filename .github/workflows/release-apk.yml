@@ -143,12 +143,12 @@ jobs:
         run: |
           $ver = "${{ steps.ver.outputs.version }}"
           $notes = @"
-          ``CHANGES.md``의 맨 위 항목이 이 버전에서 바뀐 내용입니다.
+          키가 들어 있지 않은 설치 파일입니다(디버그, arm64). 폰이나 태블릿에서 APK를 열어 설치합니다.
+          v1.12 이상이 깔려 있으면 앱 안에서 업데이트할 수 있습니다(홈의 알림 또는 설정 > 앱 정보 > 업데이트 확인).
 
-          **설치**
-          - ``inkpick-v$ver-nokey.apk``를 받아 폰이나 태블릿에서 눌러 설치합니다 (디버그 빌드, arm64).
-          - 이 APK에는 AI 키가 없습니다. 손글씨 인식과 일정 찾기는 그대로 되고, AI 교정·정리는 설정 > AI에 Gemini API 키를 넣으면 켜집니다.
-          - 다른 PC에서 빌드한 버전이 깔려 있으면 서명이 달라 덮어 설치가 안 됩니다. 기존 앱을 지우고 설치합니다(노트가 지워집니다).
+          - 손글씨 인식과 일정 찾기는 그대로 됩니다.
+          - AI 교정·정리·요약은 로그인하면 키 없이 쓸 수 있고(서버에 켜져 있을 때), 설정 > AI에 자신의 키를 넣어도 됩니다.
+          - 바뀐 내용은 저장소의 CHANGES.md 맨 위 항목에 있습니다.
           "@
           $notes = ($notes -split "`n" | ForEach-Object { $_.TrimStart() }) -join "`n"
           Set-Content -Path release_notes.md -Value $notes -Encoding utf8

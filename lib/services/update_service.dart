@@ -106,10 +106,11 @@ class UpdateService {
       final have = info.size > 0 && await file.exists() && await file.length() == info.size;
       if (!have) {
         // 옮겨 가는 주소를 하나씩 따라가며 믿을 수 있는 곳인지 본다
-        var uri = Uri.parse(info.url);
+        var uri = resolveApkUrl(info.url, kSyncServer);
+        final serverHost = Uri.parse(kSyncServer).host;
         HttpClientResponse? res;
         for (var hop = 0; hop < 5; hop++) {
-          if (uri.scheme != 'https' || !isTrustedDownloadHost(uri.host)) return '받는 주소가 올바르지 않습니다.';
+          if (uri.scheme != 'https' || !isTrustedDownloadHost(uri.host, server: serverHost)) return '받는 주소가 올바르지 않습니다.';
           final req = await client.getUrl(uri);
           req.followRedirects = false;
           final r = await req.close().timeout(const Duration(seconds: 30));

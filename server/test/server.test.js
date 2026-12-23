@@ -949,3 +949,37 @@ test('앱 새 버전 알림: 깃허브의 최신 릴리스를 읽어 두고, 이
     await t.stop();
   }
 });
+
+test('비공개 저장소: 설치 파일을 서버가 받아 건넨다. 토큰은 깃허브에만 가고 앱에는 서버 주소를 알려 준다', async () => {
+  const seen = [];
+  const bytes = Buffer.alloc(5000, 7);
+  const fetchImpl = async (url, init) => {
+    seen.push({ url, auth: init.headers.authorization, accept: init.headers.accept });
+    if (url.endsWith('/releases/latest')) {
+      return new Response(JSON.stringify({ tag_name: 'v1.12.1', body: '', assets: [{ id: 77, name: 'a.apk', size: bytes.length, browser_download_url: 'https://github.com/team/app/releases/download/v1.12.1/a.apk' }] }), { status: 200 });
+    }
+    return new Response(bytes, { status: 200 });
+  };
+  const s = await start(':memory:', { appRelease: { repo: 'team/app', token: 'ghp_secret_token' }, fetchImpl });
+  try {
+    const latest = (await call(s.base, 'GET', '/api/app/latest')).json;
+    assert.equal(latest.url, '/api/app/apk/1.12.1');
+    assert.ok(!JSON.stringify(latest).includes('ghp_'));
+    const r = await fetch(s.base + latest.url);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('content-type'), 'application/vnd.android.package-archive');
+    assert.equal((await r.arrayBuffer()).byteLength, bytes.length);
+    assert.equal(seen.at(-1).url, 'https://api.github.com/repos/team/app/releases/assets/77');
+    assert.equal(seen.at(-1).auth, 'Bearer ghp_secret_token');
+    assert.equal((await fetch(s.base + '/api/app/apk/9.9.9')).status, 404); // 최신이 아닌 버전은 없다
+  } finally {
+    await s.stop();
+  }
+  // 토큰이 없는 서버(공개 저장소)에는 이 주소가 없다
+  const open = await start(':memory:', { appRelease: { repo: 'team/app' }, fetchImpl });
+  try {
+    assert.equal((await fetch(open.base + '/api/app/apk/1.12.1')).status, 404);
+  } finally {
+    await open.stop();
+  }
+});
