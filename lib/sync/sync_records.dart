@@ -9,6 +9,7 @@
 import 'dart:convert';
 
 import '../models/models.dart';
+import '../models/rec.dart';
 
 /// 서버와 주고받는 한 조각.
 class SyncRecord {
@@ -90,6 +91,9 @@ SyncRecord folderRecord(Subject s) => SyncRecord(
       id: s.uid,
       data: <String, dynamic>{'name': s.name, 'aliases': s.aliases, 'color': s.color},
     );
+
+/// 녹음 기록 하나를 레코드로(글로 바뀐 결과와 제목·요약만. 녹음 파일은 가지 않는다).
+SyncRecord recRecord(NoteRec r) => SyncRecord(kind: 'rec', id: r.id, noteId: r.noteUid, data: r.toData());
 
 /// 노트 하나를 레코드들로. [folderUid]는 이 노트가 든 폴더의 uid(없으면 null).
 /// 아무것도 없는 새 노트(획도 글도 제목도 없음)는 올리지 않는다.

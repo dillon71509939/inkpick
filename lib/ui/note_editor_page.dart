@@ -14,10 +14,12 @@ import 'package:flutter/services.dart';
 
 import '../db/app_database.dart';
 import '../models/models.dart';
+import '../models/rec.dart';
 import '../parser/schedule_parser.dart';
 import '../recognition/ink_recognizer.dart';
 import '../services/app_settings.dart';
 import '../services/llm_service.dart';
+import '../services/rec_service.dart';
 import '../services/schedule_decider.dart';
 import '../services/schedule_service.dart';
 import '../services/sync_service.dart';
@@ -25,9 +27,11 @@ import '../util/dates.dart';
 import '../util/doc_structure.dart';
 import '../util/folder_rules.dart';
 import '../util/ink_rows.dart';
+import '../util/rec_text.dart';
 import '../util/recog_fix.dart';
 import 'share_sheet.dart';
 import 'confirm_cards_page.dart';
+import 'rec_page.dart';
 import 'theme.dart';
 import 'widgets/event_editor.dart';
 import 'widgets/ink_canvas.dart';
@@ -186,8 +190,144 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     SyncService.instance.sharesRevision.addListener(_onPeers);
     _docView = widget.startInTextView;
     _typeController.addListener(_onTypeChanged);
+    RecService.instance.revision.addListener(_loadRecs);
+    RecService.instance.playback.addListener(_onRecPlayback);
+    _loadRecs();
     _init();
   }
+
+  // ------------------------------------------------------------ 녹음
+  List<NoteRec> _recs = <NoteRec>[]; // 이 노트의 녹음 기록(글씨를 눌러 그때 녹음을 찾는 데 쓴다)
+
+  bool _wasListening = false;
+
+  /// 듣기를 시작하거나 멈추면 종이의 동작(필기 ↔ 눌러 듣기)이 바뀌므로 다시 그린다.
+  void _onRecPlayback() {
+    final now = _tapListens;
+    if (now == _wasListening || !mounted) return;
+    _wasListening = now;
+    setState(() {});
+  }
+
+  Future<void> _loadRecs() async {
+    final recs = await _db.recsOf(_note.uid);
+    if (mounted) setState(() => _recs = recs);
+  }
+
+  Future<void> _openRecs([String? openId]) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => RecPage(note: _note, readOnly: _readOnly, openId: openId)),
+    );
+    // 녹음 화면에서 등록한 일정이 있을 수 있다
+    final id = _note.id;
+    if (id != null && mounted) {
+      for (final e in await _db.eventsForNote(id)) {
+        final r = e.sourceRow;
+        if (r != null && e.type != EventType.review) _rowEvent[r] = e;
+      }
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _recToast(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(text), duration: Duration(seconds: 2)));
+  }
+
+  /// 녹음을 듣는 중에 종이를 눌렀다: 그 글씨를 쓸 때 하던 말로 간다.
+  Future<void> _listenAt(Offset p) async {
+    final stroke = strokeNear(_note.strokes, p.dx, p.dy);
+    if (stroke == null) return;
+    final hit = recForStroke(_recs.where((NoteRec r) => r.hasAudio), stroke);
+    if (hit == null) {
+      _recToast('이 글씨는 녹음하면서 쓴 것이 아닙니다.');
+      return;
+    }
+    // 쓰기 조금 전부터 들려준다(말을 듣고 나서 받아 적으므로)
+    final error = await RecService.instance.play(hit.$1, atMs: hit.$2 - 3000);
+    if (error != null) _recToast(error);
+  }
+
+  /// 도구 줄 아래: 녹음 중이면 시계와 끝내기, 듣는 중이면 재생 막대.
+  Widget _buildRecBar() {
+    final service = RecService.instance;
+    return ListenableBuilder(
+      listenable: Listenable.merge(<Listenable>[service.live, service.playback]),
+      builder: (BuildContext ctx, Widget? _) {
+        final live = service.live.value;
+        if (live != null && live.noteUid == _note.uid) {
+          return Container(
+            height: 44,
+            padding: EdgeInsets.only(left: 14, right: 6),
+            decoration: BoxDecoration(color: kCard, border: Border(bottom: BorderSide(color: kRule))),
+            child: Row(
+              children: [
+                Icon(Icons.fiber_manual_record, color: kRed, size: 14),
+                SizedBox(width: 8),
+                ValueListenableBuilder<int>(
+                  valueListenable: service.elapsed,
+                  builder: (BuildContext c, int ms, Widget? _) =>
+                      Text(clock(ms), style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: kText)),
+                ),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Text('녹음 중 · 지금 쓰는 글씨는 나중에 눌러서 들을 수 있습니다',
+                      overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: kMuted)),
+                ),
+                TextButton.icon(
+                  onPressed: () async {
+                    final rec = await service.stop();
+                    _recToast(rec == null ? '너무 짧아서 저장하지 않았습니다.' : '녹음을 저장했습니다.');
+                  },
+                  icon: Icon(Icons.stop_circle_outlined, color: kRed),
+                  label: Text('끝내기', style: TextStyle(color: kRed)),
+                ),
+              ],
+            ),
+          );
+        }
+        final p = service.playback.value;
+        if (p == null || p.noteUid != _note.uid) return SizedBox.shrink();
+        final i = _recs.indexWhere((NoteRec r) => r.id == p.id);
+        if (i < 0) return SizedBox.shrink();
+        final rec = _recs[i];
+        final seg = segAt(rec.segs, p.pos);
+        return Container(
+          decoration: BoxDecoration(color: kCard, border: Border(bottom: BorderSide(color: kRule))),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              RecPlayerControls(rec: rec, onError: _recToast, onClose: service.stopPlayback),
+              InkWell(
+                onTap: () => _openRecs(rec.id),
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(14, 0, 14, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          seg >= 0 ? rec.segs[seg].t : (_docView ? rec.title : '글씨를 누르면 그때 한 말을 들려줍니다 · 밀면 스크롤'),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 13, color: seg >= 0 ? kText : kMuted, height: 1.4),
+                        ),
+                      ),
+                      Icon(Icons.chevron_right, size: 18, color: kFaint),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  /// 듣는 중인 녹음이 이 노트의 것이면, 종이를 누르는 것은 필기가 아니라 "그때로 가기"다.
+  bool get _tapListens => RecService.instance.playback.value?.noteUid == _note.uid;
 
   Future<void> _init() async {
     final settings = await AppSettings.load();
@@ -253,6 +393,11 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     SyncService.instance.peers.removeListener(_onPeers);
     SyncService.instance.sharesRevision.removeListener(_onPeers);
     SyncService.instance.detach(_note);
+    RecService.instance.revision.removeListener(_loadRecs);
+    RecService.instance.playback.removeListener(_onRecPlayback);
+    // 노트를 닫으면 이 노트의 녹음은 끝내서 저장하고, 듣던 것은 멈춘다
+    if (RecService.instance.live.value?.noteUid == _note.uid) RecService.instance.stop();
+    if (RecService.instance.playback.value?.noteUid == _note.uid) RecService.instance.stopPlayback();
     _idleTimer?.cancel();
     _chipTimer?.cancel();
     _saveTimer?.cancel();
@@ -1770,6 +1915,19 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                 ),
                 onPressed: _loaded && !_closing ? _openShare : null,
               ),
+            ValueListenableBuilder<RecLive?>(
+              valueListenable: RecService.instance.live,
+              builder: (BuildContext ctx, RecLive? live, Widget? _) => IconButton(
+                tooltip: '녹음',
+                icon: Badge(
+                  isLabelVisible: live == null && _recs.isNotEmpty,
+                  label: Text('${_recs.length}'),
+                  backgroundColor: kPrimaryFg,
+                  child: Icon(live != null ? Icons.mic : Icons.mic_none, color: live != null ? kRed : null),
+                ),
+                onPressed: _loaded && !_closing ? _openRecs : null,
+              ),
+            ),
             IconButton(
               tooltip: _note.favorite ? '즐겨찾기 해제' : '즐겨찾기',
               icon: Icon(_note.favorite ? Icons.star : Icons.star_border, color: _note.favorite ? kStar : null),
@@ -1898,6 +2056,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
             ),
           ),
         if (!_docView && !_readOnly) _buildToolbar(),
+        _buildRecBar(),
         Expanded(child: _docView ? _buildDocView() : _buildCanvasArea()),
         if (!_docView) _buildLiveStrip(),
       ],
@@ -2106,6 +2265,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                                       onScrollXBy: _scrollXBy,
                                       onPinch: _onPinch,
                                       onStylusSeen: _onStylusSeen,
+                                      onTap: _tapListens ? _listenAt : null,
                                       // 붙인 그림: 종이 위, 필기 아래. 눌러도 필기를 막지 않는다
                                       underlay: [
                                         for (final im in _images)

@@ -39,7 +39,7 @@ if ($main -notmatch "InkPickApp") {
 Step "2. 안드로이드 설정 (권한, 앱 이름, minSdk 24, 아이콘)"
 $manifestPath = Join-Path $PSScriptRoot "android\app\src\main\AndroidManifest.xml"
 $xml = [System.IO.File]::ReadAllText($manifestPath)
-$perms = @("android.permission.INTERNET", "android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR")
+$perms = @("android.permission.INTERNET", "android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR", "android.permission.RECORD_AUDIO")
 $add = ""
 foreach ($p in $perms) {
     if ($xml -notmatch [regex]::Escape($p)) { $add += "`n    <uses-permission android:name=`"$p`" />" }

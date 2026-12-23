@@ -424,6 +424,65 @@ class LlmService {
     return doc;
   }
 
+  // ================================================================ 4) 녹음 요약
+  static const String speechSystem = '''
+너는 수업·회의 녹음을 글로 옮긴 것을 읽고 요약하는 도구다. 글은 음성 인식 결과라 틀린 낱말이 섞여 있다.
+
+규칙
+1. 녹음에 나온 내용만 쓴다. 설명이나 추측을 덧붙이지 않는다. 숫자와 날짜는 그대로 둔다.
+2. title: 내용을 대표하는 짧은 제목(20자 이내).
+3. summary: "- "로 시작하는 짧은 항목 3~8개. 한 줄에 하나씩, 줄바꿈으로 나눈다. 과제·시험처럼 날짜가 있는 일정은 "- [일정] "으로 시작한다.
+4. 분명한 인식 오류는 문맥과 과목 목록을 보고 바로잡아 쓴다. 확실하지 않으면 원문대로 둔다.
+5. 내용이 아주 짧으면 억지로 늘리지 않는다.
+
+출력은 JSON 하나: {"title": "...", "summary": "- ...\\n- ..."}
+''';
+
+  /// 녹음 요약 응답 해석: (제목, 요약). 요약이 없거나 원문보다 길면(지어낸 경우) null.
+  static (String, String)? parseSpeechResponse(String text, String original) {
+    final decoded = _decodeObject(text);
+    if (decoded == null) return null;
+    final value = decoded['summary'];
+    if (value is! String) return null;
+    final lines = <String>[
+      for (final l in value.replaceAll('\r\n', '\n').split('\n'))
+        if (l.trim().isNotEmpty) l.trim().startsWith('-') ? l.trim() : '- ${l.trim()}'
+    ];
+    if (lines.isEmpty) return null;
+    final summary = lines.take(12).join('\n');
+    if (summary.length > original.trim().length + 200) return null;
+    var title = decoded['title'] is String ? _oneLine(decoded['title'] as String) : '';
+    if (title.length > 30) title = title.substring(0, 30);
+    return (title, summary);
+  }
+
+  /// 녹음을 옮긴 글을 요약한다. 실패하면 null(이유는 [lastError]).
+  Future<(String, String)?> summarizeSpeech({
+    required String apiKey,
+    String model = defaultModel,
+    required String text,
+    List<Subject> subjects = const <Subject>[],
+  }) async {
+    var body = text.trim();
+    if (body.length < 20) {
+      lastError = '요약할 내용이 너무 짧습니다';
+      return null;
+    }
+    // 아주 긴 녹음은 앞에서부터 6만 자까지만 보낸다(한 시간 수업이 2만 자쯤이다)
+    if (body.length > 60000) body = body.substring(0, 60000);
+    final out = await _generate(
+      apiKey: apiKey,
+      model: model,
+      system: speechSystem,
+      user: buildDocPrompt(text: body, subjects: subjects),
+      timeout: const Duration(seconds: 40),
+    );
+    if (out == null) return null;
+    final parsed = parseSpeechResponse(out, body);
+    if (parsed == null) lastError = '요약 결과를 읽지 못했습니다';
+    return parsed;
+  }
+
   // ================================================================ 요청
   /// Gemini API 응답 전체(JSON 문자열)에서 모델이 낸 글만 꺼낸다.
   static String? extractModelText(String body) {

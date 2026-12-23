@@ -18,7 +18,8 @@ import { readFile, stat } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
-import { KINDS, QuotaError, UserLimitError } from './db.js';
+import { KINDS, QuotaError, UserLimitError, NOTE_PARTS, OPTIONAL_KINDS, monthOf } from './db.js';
+import { normalizeSegments } from './stt.js';
 
 const MAX_BODY = 8 * 1024 * 1024; // 요청 하나의 최대 크기
 const MAX_SOCKETS_PER_USER = 8; // 한 사람이 동시에 열어 둘 수 있는 연결 수(기기·창)
@@ -29,7 +30,8 @@ const MAX_SOCKET_MESSAGES_PER_SECOND = 40; // 연결 하나가 1초에 보낼 �
 //   all:   한 주소에서 오는 전체 요청. 학교처럼 여러 사람이 한 주소를 같이 쓰는 곳을 생각해 넉넉히 잡았다
 //   user:  로그인한 사람의 보통 요청(저장·받기). 같이 쓰며 빠르게 치는 경우까지 넉넉히 잡았다
 //   share: 공유 설정을 바꾸는 요청(초대, 링크, 들어가기, 계정 삭제)
-const RATE = { ip: 30, all: 6000, user: 1200, share: 60 };
+//   stt:   녹음 변환 요청(올리기). 한 번이 크고 돈이 드는 요청이라 따로 센다
+const RATE = { ip: 30, all: 6000, user: 1200, share: 60, stt: 6 };
 
 /** 모든 응답에 붙이는 보안 머리말 */
 const SECURITY_HEADERS = {
@@ -37,7 +39,7 @@ const SECURITY_HEADERS = {
   'x-frame-options': 'DENY', // 다른 사이트가 이 페이지를 틀 안에 넣어 클릭을 가로채지 못하게
   'referrer-policy': 'strict-origin-when-cross-origin', // 다른 사이트로 나갈 때 주소의 뒷부분(초대 링크 글자 등)을 넘기지 않는다
   'cross-origin-opener-policy': 'same-origin-allow-popups', // 구글 로그인 창은 허용
-  'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+  'permissions-policy': 'camera=(), microphone=(self), geolocation=(), payment=()', // 마이크는 이 사이트의 녹음에만
   'strict-transport-security': 'max-age=15552000', // 반년 동안 https로만 접속
 };
 
@@ -55,6 +57,7 @@ const csp = (nonce) =>
     "frame-src https://accounts.google.com/gsi/",
     "connect-src 'self' wss: https://accounts.google.com/gsi/ https://cloudflareinsights.com",
     "img-src 'self' data: https://*.googleusercontent.com",
+    "media-src 'self' blob:", // 올린 녹음 파일을 그 자리에서 들어 보기
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'self'",
@@ -109,13 +112,40 @@ export function validateRecords(records) {
         throw new HttpError(400, '그림 레코드가 잘못됐습니다.');
       }
     }
+    if (r.kind === 'rec' && !r.deleted) {
+      // 녹음 기록: 언제 얼마나 녹음했는지와 변환된 글. 녹음 파일 자체는 서버에 오지 않는다
+      const d = r.data ?? {};
+      const okNum = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+      const segs = d.segs ?? [];
+      const okSegs = Array.isArray(segs) && segs.length <= 5000 && segs.every((g) => g && okNum(g.s) && okNum(g.e) && typeof g.t === 'string' && g.t.length <= 2000);
+      if (!r.noteId || !okNum(d.at) || !okNum(d.dur) || !okSegs || (d.title != null && typeof d.title !== 'string') || (d.summary != null && typeof d.summary !== 'string')) {
+        throw new HttpError(400, '녹음 레코드가 잘못됐습니다.');
+      }
+    }
     if (r.base != null && (typeof r.base !== 'string' || r.base.length > MAX_RECORD_BYTES)) {
       throw new HttpError(400, 'base가 잘못됐습니다.');
     }
   }
 }
 
-export function createApp({ store, auth, publicDir, devLogin = false, googleClientIds = [], version = 'dev', log = () => {} }) {
+export function createApp({
+  store,
+  auth,
+  publicDir,
+  devLogin = false,
+  googleClientIds = [],
+  version = 'dev',
+  log = () => {},
+  stt = null, // 녹음을 글로 바꾸는 서비스(없으면 기능이 꺼진다)
+  sttLimits = {}, // { monthlyMinutes: 한 사람의 한 달 한도, maxMb: 파일 하나의 크기, maxMinutes: 녹음 하나의 길이 }
+  adminEmails = [], // 관리자 화면을 볼 수 있는 계정
+}) {
+  const sttMonthly = (sttLimits.monthlyMinutes ?? 180) * 60;
+  const sttMaxBytes = (sttLimits.maxMb ?? 60) * 1024 * 1024;
+  const sttMaxSeconds = (sttLimits.maxMinutes ?? 180) * 60;
+  const admins = new Set(adminEmails.map((e) => String(e).trim().toLowerCase()).filter(Boolean));
+  const isAdmin = (user) => !!user.email && admins.has(user.email.toLowerCase());
+  const startedAt = Date.now();
   // 개발용 로그인은 이름만 대면 누구로든 들어갈 수 있다. 구글 로그인이 설정된 서버(운영)에서는 실수로 켜도 무시한다
   if (devLogin && googleClientIds.length > 0) {
     log('경고: 구글 로그인이 설정된 서버에서는 DEV_LOGIN을 무시합니다.');
@@ -271,11 +301,80 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
     const user = session == null ? null : store.user(session.id);
     // "모든 기기에서 로그아웃"을 누른 뒤에는 그 전에 만든 토큰을 받지 않는다
     if (!user || session.iat < (user.valid_after ?? 0)) throw new HttpError(401, '로그인이 필요합니다.');
+    if (user.blocked === 1) throw new HttpError(403, '이 계정은 관리자가 사용을 멈춰 두었습니다.');
     limit(`user:${user.id}`, RATE.user);
+    store.touch(user.id);
     return user;
   }
 
   const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, picture: u.picture });
+
+  // ---------------------------------------------------------------- 녹음을 글로
+  const sttLimitOf = (user) => (user.stt_limit_min != null ? user.stt_limit_min * 60 : sttMonthly);
+  const sttInfo = (user) => ({
+    enabled: !!stt,
+    usedSeconds: store.sttUsed(user.id, monthOf()),
+    limitSeconds: sttLimitOf(user),
+    maxBytes: sttMaxBytes,
+    maxSeconds: sttMaxSeconds,
+  });
+  const AUDIO_TYPES = { 'audio/mp4': 'm4a', 'audio/m4a': 'm4a', 'audio/x-m4a': 'm4a', 'audio/aac': 'aac', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/flac': 'flac', 'audio/ogg': 'ogg', 'audio/webm': 'webm', 'video/mp4': 'mp4' };
+  let sttUploading = 0; // 지금 받고 있는 녹음 파일 수
+  const sttRunning = new Set(); // 지금 결과를 기다리고 있는 작업 번호
+
+  async function readRaw(req, max) {
+    const declared = Number(req.headers['content-length'] ?? 0);
+    if (declared > max) throw new HttpError(413, `파일이 너무 큽니다. ${Math.floor(max / 1024 / 1024)}MB까지 올릴 수 있습니다.`);
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > max) throw new HttpError(413, `파일이 너무 큽니다. ${Math.floor(max / 1024 / 1024)}MB까지 올릴 수 있습니다.`);
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  }
+
+  /** 작업을 끝낸다. 실패면 쓴 시간을 돌려준다. */
+  let closed = false; // 서버가 내려가는 중이면 남은 작업은 건드리지 않는다(다시 켜지면 이어서 기다린다)
+  function finishStt(job, { segments, error }) {
+    sttRunning.delete(job.id);
+    if (closed) return;
+    if (error) {
+      store.sttSet(job.id, { status: 'error', error: String(error).slice(0, 300), finished_at: Date.now() });
+      store.sttAdd(job.owner_id, monthOf(job.created_at), -job.seconds);
+      log('녹음 변환 실패:', job.id, String(error).slice(0, 300));
+    } else {
+      store.sttSet(job.id, { status: 'done', result: JSON.stringify(normalizeSegments(segments)), finished_at: Date.now() });
+    }
+    notifyUser(job.owner_id, { type: 'stt', id: job.id });
+  }
+
+  /** 바깥 서비스에 결과를 물어 가며 기다린다. 서버가 다시 켜진 뒤에도 작업 번호만 있으면 이어서 기다릴 수 있다. */
+  function watchStt(job) {
+    if (!stt || sttRunning.has(job.id) || !job.provider_id) return;
+    sttRunning.add(job.id);
+    const tick = async () => {
+      if (closed) return;
+      try {
+        const segments = await stt.poll(job.provider_id);
+        if (segments) return finishStt(job, { segments });
+        if (Date.now() - job.created_at > 3 * 3600_000) return finishStt(job, { error: '시간이 너무 오래 걸려 멈췄습니다.' });
+      } catch (e) {
+        return finishStt(job, { error: e.message });
+      }
+      setTimeout(tick, stt.pollEveryMs).unref();
+    };
+    setTimeout(tick, stt.pollEveryMs).unref();
+  }
+
+  const sttSweep = setInterval(() => store.sttSweep(), 30 * 60_000);
+  sttSweep.unref();
+
+  function notifyUser(userId, message) {
+    const text = JSON.stringify(message);
+    for (const ws of sockets.get(userId) ?? []) if (ws.readyState === ws.OPEN) ws.send(text);
+  }
 
   async function api(req, res, url) {
     const route = `${req.method} ${url.pathname}`;
@@ -318,6 +417,8 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
         user: publicUser(user),
         latest: store.latest(user.id),
         usage: { used: store.usage(user.id), quota: store.quotaBytes },
+        stt: sttInfo(user),
+        ...(isAdmin(user) ? { admin: true } : {}),
       });
     }
 
@@ -326,16 +427,17 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       const since = Math.max(0, Number.parseInt(url.searchParams.get('since') ?? '0', 10) || 0);
       const limit = Math.min(2000, Math.max(1, Number.parseInt(url.searchParams.get('limit') ?? '500', 10) || 500));
       // caps=image: 그림을 다룰 줄 아는 앱·웹이라는 표시. 없으면 그림 레코드는 주지 않는다
-      const images = (url.searchParams.get('caps') ?? '').split(',').includes('image');
-      return send(res, 200, store.pull(user.id, since, limit, { images }));
+      const caps = (url.searchParams.get('caps') ?? '').split(',').filter((c) => OPTIONAL_KINDS.includes(c));
+      return send(res, 200, store.pull(user.id, since, limit, { caps }));
     }
 
     if (route === 'POST /api/sync') {
       const user = await requireUser(req);
       const body = await readJson(req);
       // 그림을 모르는 예전 앱이 보낸 그림 레코드(주로 "지웠다")는 받지 않는다: 모르는 것을 없는 것으로 착각해 지우는 일을 막는다
-      const knowsImages = Array.isArray(body.caps) && body.caps.includes('image');
-      if (Array.isArray(body.records) && !knowsImages) body.records = body.records.filter((r) => r?.kind !== 'image');
+      // (녹음 기록도 같다. 안다고 밝힌 종류만 받는다)
+      const known = new Set(Array.isArray(body.caps) ? body.caps : []);
+      if (Array.isArray(body.records)) body.records = body.records.filter((r) => !OPTIONAL_KINDS.includes(r?.kind) || known.has(r.kind));
       validateRecords(body.records);
       const device = String(body.device ?? '').slice(0, 60);
 
@@ -348,7 +450,7 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       // (공유를 모르는 예전 앱에서 공유받은 노트를 지우면 주인의 내용이 지워질 수 있어서 막는다)
       const wiping = new Set(body.records.filter((r) => r.kind === 'note' && r.deleted).map((r) => r.id));
       for (const r of body.records) {
-        const noteId = r.kind === 'note' ? r.id : r.kind === 'stroke' || r.kind === 'line' || r.kind === 'image' ? (r.noteId ?? null) : null;
+        const noteId = r.kind === 'note' ? r.id : NOTE_PARTS.has(r.kind) ? (r.noteId ?? null) : null;
         let ownerId = user.id;
         let record = r;
         if (noteId) {
@@ -394,6 +496,131 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
         for (const id of audience) notify(id, top, device);
       }
       return send(res, 200, { applied: applied.map(({ fresh, ...a }) => a), latest: store.latest(user.id), refused });
+    }
+
+    // ---------------------------------------------------------------- 녹음을 글로
+    if (route === 'GET /api/stt') {
+      const user = await requireUser(req);
+      return send(res, 200, sttInfo(user));
+    }
+
+    // 녹음 파일을 그대로(본문 전체가 파일) 올린다. 서버는 파일을 저장하지 않고 변환 서비스로 넘긴 뒤 버린다.
+    // 바로 작업 번호를 돌려주고, 결과는 GET /api/stt/번호 로 받아 간다(긴 녹음은 몇 분 걸린다).
+    if (route === 'POST /api/stt') {
+      const user = await requireUser(req);
+      if (!stt) throw new HttpError(503, '이 서버에는 녹음 변환이 켜져 있지 않습니다.');
+      limit(`stt:${user.id}`, RATE.stt);
+      const type = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+      const ext = AUDIO_TYPES[type];
+      if (!ext) throw new HttpError(415, '녹음 파일(m4a, mp3, wav 등)만 올릴 수 있습니다.');
+      if (store.sttWorking(user.id) >= 2) throw new HttpError(429, '변환 중인 녹음이 있습니다. 끝난 뒤에 다시 해 주세요.');
+      // 파일을 통째로 메모리에 올려 두고 넘기므로, 한꺼번에 받는 수를 서버 전체에서 묶어 둔다
+      // (받는 동안과 바깥 서비스로 넘기는 동안 메모리를 쓴다. 컨테이너 메모리 한도 안에 들도록 둘까지만)
+      if (sttUploading >= 2) throw new HttpError(503, '지금 변환 요청이 많습니다. 잠시 뒤에 다시 해 주세요.');
+      sttUploading++;
+      let handedOver = false;
+      try {
+      const bytes = await readRaw(req, sttMaxBytes);
+      if (bytes.length < 1000) throw new HttpError(400, '녹음이 너무 짧습니다.');
+      // 길이는 보낸 쪽이 알려 준다. 속일 수 없게, 파일 크기로 봐서 말이 안 되게 짧으면 크기로 어림한 값을 쓴다
+      const claimed = Math.round(Number(url.searchParams.get('seconds')) || 0);
+      const seconds = Math.max(claimed, Math.ceil((bytes.length * 8) / 256_000), 1);
+      if (seconds > sttMaxSeconds) throw new HttpError(413, `녹음 하나는 ${Math.floor(sttMaxSeconds / 60)}분까지 바꿀 수 있습니다.`);
+      const month = monthOf();
+      const left = sttLimitOf(user) - store.sttUsed(user.id, month);
+      if (seconds > left) {
+        throw new HttpError(402, `이번 달 변환 한도를 넘습니다. 남은 시간 ${Math.max(0, Math.floor(left / 60))}분, 이 녹음 ${Math.ceil(seconds / 60)}분.`);
+      }
+      const keywords = (url.searchParams.get('kw') ?? '')
+        .split(',')
+        .map((k) => k.trim())
+        .filter((k) => /^[가-힣A-Za-z0-9 ]{2,20}$/.test(k))
+        .slice(0, 50);
+      const id = randomBytes(12).toString('hex');
+      store.sttCreate({ id, ownerId: user.id, seconds, provider: stt.name });
+      store.sttAdd(user.id, month, seconds);
+      const job = store.sttJob(id);
+      sttRunning.add(id);
+      // 여기서부터는 기다리지 않고 돌려준다. 접수가 끝나면 결과를 물어 가며 기다린다
+      stt
+        .submit({ bytes, mime: type, name: `rec.${ext}` }, { keywords })
+        .then((r) => {
+          if (closed) return;
+          if (r.segments) return finishStt(job, { segments: r.segments });
+          store.sttSet(id, { provider_id: r.id });
+          sttRunning.delete(id);
+          watchStt({ ...job, provider_id: r.id });
+        })
+        .catch((e) => finishStt(job, { error: e.message }))
+        .finally(() => sttUploading--);
+      handedOver = true;
+      return send(res, 200, { id, seconds });
+      } finally {
+        if (!handedOver) sttUploading--;
+      }
+    }
+
+    const sttRoute = /^\/api\/stt\/([a-f0-9]{24})$/.exec(url.pathname);
+    if (sttRoute && req.method === 'GET') {
+      const user = await requireUser(req);
+      const job = store.sttJob(sttRoute[1]);
+      // 남의 작업은 없는 것과 같은 답을 준다
+      if (!job || job.owner_id !== user.id) throw new HttpError(404, '그런 변환 작업이 없습니다.');
+      if (job.status === 'working') {
+        watchStt(job); // 서버가 다시 켜진 뒤라면 여기서 이어서 기다린다
+        return send(res, 200, { status: 'working', seconds: job.seconds });
+      }
+      // 실패한 까닭은 바깥 서비스가 준 글이라 그대로 내보내지 않는다(자세한 것은 서버 기록과 관리자 화면에만 남긴다)
+      if (job.status === 'error') {
+        const ours = /^(시간이 너무 오래|빈 녹음)/.test(job.error ?? '');
+        return send(res, 200, { status: 'error', error: ours ? job.error : '글로 바꾸지 못했습니다. 잠시 뒤에 다시 해 주세요. 쓴 시간은 돌려 드렸습니다.' });
+      }
+      if (!job.result) return send(res, 200, { status: 'error', error: '결과를 보관하는 기간(하루)이 지났습니다. 다시 변환해 주세요.' });
+      return send(res, 200, { status: 'done', seconds: job.seconds, segments: JSON.parse(job.result) });
+    }
+
+    // ---------------------------------------------------------------- 관리자
+    if (url.pathname.startsWith('/api/admin/')) {
+      const user = await requireUser(req);
+      // 관리자가 아니면 이 주소가 있는지도 알려 주지 않는다
+      if (!isAdmin(user)) throw new HttpError(404, '없는 주소입니다.');
+      if (route === 'GET /api/admin/overview') {
+        return send(res, 200, {
+          ...store.adminOverview(monthOf()),
+          server: {
+            version,
+            startedAt,
+            month: monthOf(),
+            quotaBytes: store.quotaBytes,
+            maxUsers: store.maxUsers,
+            stt: { enabled: !!stt, provider: stt?.name ?? '', monthlySeconds: sttMonthly, maxBytes: sttMaxBytes, maxSeconds: sttMaxSeconds },
+            online: [...sockets.entries()].filter(([, set]) => set.size > 0).length,
+            googleLogin: googleClientIds.length > 0,
+            devLogin,
+          },
+        });
+      }
+      const userRoute = /^\/api\/admin\/users\/(\d{1,9})$/.exec(url.pathname);
+      if (userRoute && req.method === 'POST') {
+        const target = store.user(Number(userRoute[1]));
+        if (!target) throw new HttpError(404, '그런 사용자가 없습니다.');
+        const body = await readJson(req);
+        const change = {};
+        if (typeof body.blocked === 'boolean') {
+          if (target.id === user.id) throw new HttpError(400, '자기 계정은 막을 수 없습니다.');
+          change.blocked = body.blocked;
+        }
+        if (body.sttLimitMin === null) change.sttLimitMin = null;
+        else if (Number.isInteger(body.sttLimitMin) && body.sttLimitMin >= 0 && body.sttLimitMin <= 100_000) change.sttLimitMin = body.sttLimitMin;
+        store.adminSetUser(target.id, change);
+        if (change.blocked) {
+          for (const ws of sockets.get(target.id) ?? []) ws.close(4001, 'blocked');
+          sockets.delete(target.id);
+        }
+        log('관리자 변경:', user.id, '→', target.id, JSON.stringify(change));
+        return send(res, 200, { ok: true });
+      }
+      throw new HttpError(404, '없는 주소입니다.');
     }
 
     // ---------------------------------------------------------------- 공유
@@ -613,6 +840,11 @@ export function createApp({ store, auth, publicDir, devLogin = false, googleClie
       if (!res.headersSent) send(res, status, { error: status === 500 ? '서버 오류입니다.' : e.message });
       else res.end();
     }
+  });
+
+  server.on('close', () => {
+    closed = true;
+    clearInterval(sttSweep);
   });
 
   // ---- WebSocket: 입장권을 확인한 연결만 받는다

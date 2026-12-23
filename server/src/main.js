@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
 import { Auth } from './auth.js';
 import { createApp } from './app.js';
+import { createStt } from './stt.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT ?? 8080);
@@ -26,12 +27,24 @@ mkdirSync(dataDir, { recursive: true });
 const store = openDb(path.join(dataDir, 'inkpick.db'), { quotaBytes: Math.round(quotaMb * 1024 * 1024), maxUsers });
 const auth = new Auth({ secret: process.env.SESSION_SECRET ?? '', googleClientIds });
 const version = process.env.APP_VERSION || 'dev';
+const say = (...a) => console.log(new Date().toISOString(), ...a);
+// 녹음을 글로 바꾸는 서비스. 키가 없으면 기능이 꺼진다(앱과 웹에는 "켜져 있지 않다"고 보인다)
+const stt = createStt({ env: process.env, log: say });
+const sttLimits = {
+  monthlyMinutes: number(process.env.STT_MONTHLY_MINUTES, 180),
+  maxMb: number(process.env.STT_MAX_MB, 60),
+  maxMinutes: number(process.env.STT_MAX_MINUTES, 180),
+};
+const adminEmails = (process.env.ADMIN_EMAILS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 const server = createApp({
   store,
   auth,
   googleClientIds,
   devLogin,
   version,
+  stt,
+  sttLimits,
+  adminEmails,
   publicDir: path.join(here, '..', 'public'),
   log: (...a) => console.log(new Date().toISOString(), ...a),
 });
@@ -39,6 +52,7 @@ const server = createApp({
 server.listen(port, () => {
   console.log(`버전 ${version}`);
   console.log(`잉크픽 서버가 ${port}번 포트에서 듣고 있습니다. 구글 클라이언트 ${googleClientIds.length}개, 개발 로그인 ${devLogin ? '켜짐' : '꺼짐'}, 한 사람 ${quotaMb || '무제한'}MB, 가입 ${maxUsers || '무제한'}명까지`);
+  console.log(`녹음 변환 ${stt ? `${stt.name}, 한 사람 한 달 ${sttLimits.monthlyMinutes}분, 파일 ${sttLimits.maxMb}MB·${sttLimits.maxMinutes}분까지` : '꺼짐'}, 관리자 ${adminEmails.length}명`);
   if (googleClientIds.length === 0 && !devLogin) console.log('경고: GOOGLE_CLIENT_IDS가 없어 아무도 로그인할 수 없습니다.');
 });
 

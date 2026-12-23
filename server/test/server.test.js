@@ -722,3 +722,141 @@ test('그림: 붙여 넣은 그림이 저장되고, 그림을 모르는 예전 �
     await s.stop();
   }
 });
+
+// ------------------------------------------------------------------ 녹음을 글로, 관리자
+import { createStt, normalizeSegments } from '../src/stt.js';
+
+async function waitJob(base, token, id) {
+  for (let i = 0; i < 100; i++) {
+    const r = await call(base, 'GET', `/api/stt/${id}`, { token });
+    if (r.json.status !== 'working') return r.json;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error('변환이 끝나지 않았습니다');
+}
+const sendAudio = (base, token, bytes, query = 'seconds=60', type = 'audio/mp4') =>
+  fetch(`${base}/api/stt?${query}`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': type }, body: bytes }).then(async (r) => ({ status: r.status, json: await r.json() }));
+
+test('녹음 변환: 올리면 작업 번호를 받고, 끝나면 글을 받는다. 남의 작업은 못 본다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'inkpick-stt-'));
+  const s = await start(path.join(dir, 'a.db'), { stt: createStt({ env: { STT_PROVIDER: 'mock' } }), sttLimits: { monthlyMinutes: 3, maxMb: 1, maxMinutes: 10 } });
+  try {
+    const a = (await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:stta' } })).json.token;
+    const b = (await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:sttb' } })).json.token;
+    const info = await call(s.base, 'GET', '/api/stt', { token: a });
+    assert.equal(info.json.enabled, true);
+    assert.equal(info.json.limitSeconds, 180);
+    const audio = Buffer.alloc(4000, 7);
+    const sent = await sendAudio(s.base, a, audio);
+    assert.equal(sent.status, 200);
+    assert.match(sent.json.id, /^[a-f0-9]{24}$/);
+    const done = await waitJob(s.base, a, sent.json.id);
+    assert.equal(done.status, 'done');
+    assert.equal(done.segments.length, 3);
+    assert.match(done.segments[1].t, /자바 과제/);
+    // 남의 작업은 없는 것과 같다
+    assert.equal((await call(s.base, 'GET', `/api/stt/${sent.json.id}`, { token: b })).status, 404);
+    // 쓴 시간이 쌓인다
+    assert.equal((await call(s.base, 'GET', '/api/stt', { token: a })).json.usedSeconds, 60);
+    // 한도를 넘으면 받지 않는다(남은 2분, 요청 3분)
+    const over = await sendAudio(s.base, a, audio, 'seconds=180');
+    assert.equal(over.status, 402);
+    // 길이를 속여도 파일 크기로 어림한 값보다 줄지 않는다: 1MB에 가까운 파일은 0초가 될 수 없다
+    const big = await sendAudio(s.base, b, Buffer.alloc(900_000, 1), 'seconds=0');
+    assert.equal(big.status, 200);
+    assert.ok(big.json.seconds >= 28);
+    await waitJob(s.base, b, big.json.id);
+    // 녹음이 아닌 것, 너무 큰 것, 로그인 없는 요청
+    assert.equal((await sendAudio(s.base, a, audio, 'seconds=10', 'text/html')).status, 415);
+    assert.equal((await sendAudio(s.base, a, Buffer.alloc(1_200_000, 1), 'seconds=10')).status, 413);
+    assert.equal((await sendAudio(s.base, 'nope', audio)).status, 401);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('녹음 변환: 서비스가 실패하면 쓴 시간을 돌려주고, 꺼져 있으면 503', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'inkpick-stt2-'));
+  const failing = { name: 'x', pollEveryMs: 10, submit: async () => { throw new Error('바깥 서비스 오류'); }, poll: async () => null };
+  const s = await start(path.join(dir, 'a.db'), { stt: failing });
+  const off = await start(path.join(dir, 'b.db'));
+  try {
+    const a = (await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:sttc' } })).json.token;
+    const sent = await sendAudio(s.base, a, Buffer.alloc(4000, 7));
+    const done = await waitJob(s.base, a, sent.json.id);
+    assert.equal(done.status, 'error');
+    assert.equal((await call(s.base, 'GET', '/api/stt', { token: a })).json.usedSeconds, 0);
+    const c = (await call(off.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:sttd' } })).json.token;
+    assert.equal((await call(off.base, 'GET', '/api/stt', { token: c })).json.enabled, false);
+    assert.equal((await sendAudio(off.base, c, Buffer.alloc(4000, 7))).status, 503);
+  } finally {
+    await s.stop();
+    await off.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('녹음 기록 레코드: 안다고 밝힌 앱·웹에만 주고받는다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'inkpick-rec-'));
+  const s = await start(path.join(dir, 'a.db'));
+  try {
+    const a = (await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:reca' } })).json.token;
+    const rec = { kind: 'rec', id: 'r1', noteId: 'n1', data: { at: 1000, dur: 9000, title: '녹음 1', segs: [{ s: 0, e: 2400, t: '안녕하세요' }] } };
+    await call(s.base, 'POST', '/api/sync', { token: a, body: { device: 'new', caps: ['image', 'rec'], records: [{ kind: 'note', id: 'n1', data: { title: 't' } }, rec] } });
+    const withCap = await call(s.base, 'GET', '/api/sync?since=0&caps=image,rec', { token: a });
+    assert.equal(withCap.json.records.filter((r) => r.kind === 'rec').length, 1);
+    const without = await call(s.base, 'GET', '/api/sync?since=0&caps=image', { token: a });
+    assert.equal(without.json.records.filter((r) => r.kind === 'rec').length, 0);
+    // 모르는 앱이 "지웠다"고 보내도 지워지지 않는다
+    await call(s.base, 'POST', '/api/sync', { token: a, body: { device: 'old', caps: ['image'], records: [{ kind: 'rec', id: 'r1', noteId: 'n1', deleted: true }] } });
+    const again = await call(s.base, 'GET', '/api/sync?since=0&caps=rec', { token: a });
+    assert.equal(again.json.records.filter((r) => r.kind === 'rec' && !r.deleted).length, 1);
+    // 모양이 틀린 것은 받지 않는다
+    const bad = await call(s.base, 'POST', '/api/sync', { token: a, body: { device: 'new', caps: ['rec'], records: [{ kind: 'rec', id: 'r2', noteId: 'n1', data: { at: 1, dur: 2, segs: [{ s: 'x', e: 1, t: 'a' }] } }] } });
+    assert.equal(bad.status, 400);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('관리자: 정해 둔 계정만 현황을 보고, 계정을 막고, 변환 한도를 바꾼다', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'inkpick-adm-'));
+  const s = await start(path.join(dir, 'a.db'), { adminEmails: ['Boss@Example.com'], stt: createStt({ env: { STT_PROVIDER: 'mock' } }) });
+  try {
+    const boss = (await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:boss' } })).json;
+    const kim = (await call(s.base, 'POST', '/api/auth/google', { body: { idToken: 'good-token-for-testing:kim' } })).json;
+    await call(s.base, 'POST', '/api/sync', { token: kim.token, body: { device: 'd', records: [{ kind: 'note', id: 'n1', data: { title: '비밀 노트' } }] } });
+    assert.equal((await call(s.base, 'GET', '/api/me', { token: boss.token })).json.admin, true);
+    assert.equal((await call(s.base, 'GET', '/api/me', { token: kim.token })).json.admin, undefined);
+    // 관리자가 아니면 없는 주소
+    assert.equal((await call(s.base, 'GET', '/api/admin/overview', { token: kim.token })).status, 404);
+    assert.equal((await call(s.base, 'GET', '/api/admin/overview')).status, 401);
+    const view = await call(s.base, 'GET', '/api/admin/overview', { token: boss.token });
+    assert.equal(view.status, 200);
+    assert.equal(view.json.totals.users, 2);
+    const row = view.json.users.find((u) => u.email === 'kim@example.com');
+    assert.equal(row.notes, 1);
+    assert.equal(JSON.stringify(view.json).includes('비밀 노트'), false); // 노트 내용은 관리자에게도 주지 않는다
+    // 한도 바꾸기
+    await call(s.base, 'POST', `/api/admin/users/${kim.user.id}`, { token: boss.token, body: { sttLimitMin: 1 } });
+    assert.equal((await call(s.base, 'GET', '/api/stt', { token: kim.token })).json.limitSeconds, 60);
+    // 막기: 그 계정의 요청은 403
+    await call(s.base, 'POST', `/api/admin/users/${kim.user.id}`, { token: boss.token, body: { blocked: true } });
+    assert.equal((await call(s.base, 'GET', '/api/me', { token: kim.token })).status, 403);
+    await call(s.base, 'POST', `/api/admin/users/${kim.user.id}`, { token: boss.token, body: { blocked: false } });
+    assert.equal((await call(s.base, 'GET', '/api/me', { token: kim.token })).status, 200);
+    // 자기 자신은 못 막는다. 관리자가 아닌 사람은 바꾸지 못한다
+    assert.equal((await call(s.base, 'POST', `/api/admin/users/${boss.user.id}`, { token: boss.token, body: { blocked: true } })).status, 400);
+    assert.equal((await call(s.base, 'POST', `/api/admin/users/${boss.user.id}`, { token: kim.token, body: { blocked: true } })).status, 404);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('변환 결과 다듬기', () => {
+  const out = normalizeSegments([{ s: 500, e: 100, t: '  둘  ' }, { s: 0, e: 400, t: '하나', sp: 1 }, { s: 1, e: 2, t: '   ' }, null]);
+  assert.deepEqual(out, [{ s: 0, e: 400, t: '하나', sp: 1 }, { s: 500, e: 500, t: '둘' }]);
+});

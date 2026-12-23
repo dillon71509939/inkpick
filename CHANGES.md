@@ -1,3 +1,23 @@
+# v1.10.7 → v1.11.0 변경 내용 (2026-12-23): 녹음을 글로
+
+| 항목 | 넣은 것 | 파일 |
+|---|---|---|
+| 녹음 | 필기 화면 위의 마이크 단추로 녹음 화면을 연다. 녹음하면서 필기할 수 있고, 노트를 닫으면 녹음을 끝내 저장한다. 녹음 파일은 기기에만 둔다(m4a, 한 시간에 15MB쯤) | `lib/services/rec_service.dart`, `lib/ui/rec_page.dart`, `setup.ps1`(마이크 권한) |
+| 글로 바꾸기 | 녹음이 끝나면 서버로 올려 변환을 맡기고, 끝나면 시각이 붙은 글로 받는다. 인터넷이 없으면 녹음만 두었다가 나중에 바꾼다. 과목 이름과 약어를 같이 보내 그 낱말을 더 잘 알아듣게 한다 | `lib/services/sync_service.dart`(`sttSubmit`, `sttResult`), `server/src/stt.js` |
+| 다시 듣기 | 재생·10초 뒤로·빠르기(0.75~2배). 글의 마디를 누르면 그때로 간다. 듣는 동안 지금 말하는 마디를 표시한다 | `lib/ui/rec_page.dart` |
+| 글씨 눌러 듣기 | 녹음을 듣는 동안 종이의 글씨를 누르면 그 글씨를 쓸 때(3초 전부터) 하던 말을 들려준다 | `lib/util/rec_text.dart`(`recForStroke`), `lib/ui/widgets/ink_canvas.dart`(`onTap`) |
+| 일정 찾기 | 말한 글에서 일정으로 보이는 문장을 찾아 보여 주고, 고른 것만 등록한다. 날짜는 녹음한 날 기준으로 센다 | `lib/util/rec_text.dart`(`findRecSchedules`) |
+| AI 요약 | AI를 켠 경우 녹음 글을 항목으로 요약한다(사용자 키 사용) | `lib/services/llm_service.dart`(`summarizeSpeech`) |
+| 동기화 | 녹음 기록(`rec`: 시각·길이·제목·글·요약)을 노트와 함께 동기화한다. 이 종류를 모르는 예전 앱에는 주지 않는다 | `lib/sync/sync_records.dart`, `server/src/db.js` |
+| 웹 | 문서 칸에 "녹음" 탭: 글 보기·복사·내려받기, 가지고 있는 녹음 파일을 올려 글로 바꾸기 | `server/public/app.js` |
+| 서버 | `POST /api/stt`(파일을 저장하지 않고 변환 서비스로 넘김), 사람당 월 한도, 실패 시 시간 환불, 동시 처리 수 제한 | `server/src/app.js` |
+| 관리자 | 지정한 계정의 웹 설정에 "사용자와 사용량": 사용자·저장 공간·변환 시간·최근 작업 보기, 차단, 사람별 한도 | `server/src/app.js`, `server/public/app.js` |
+| 처리방침 | 녹음이 어디에 저장되고 언제 밖으로 나가는지 적음 | `server/public/privacy.html` |
+
+기기 DB 버전 7 → 8(`note_rec` 표).
+
+---
+
 # v1.10.6 → v1.10.7 변경 내용 (2026-12-14): 옆 일정의 과목
 
 | 항목 | 문제 | 고친 것 | 파일 |

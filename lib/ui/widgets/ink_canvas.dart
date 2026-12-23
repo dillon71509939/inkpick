@@ -66,6 +66,9 @@ class InkCanvas extends StatefulWidget {
   final ValueChanged<double>? onScrollXBy; // 좌우로 밀기(확대했을 때)
   final VoidCallback onStylusSeen;
 
+  /// 있으면 필기 대신 "누른 자리"를 알려 준다(녹음을 들으며 글씨를 눌러 그때로 가는 모드). 밀면 스크롤이다.
+  final ValueChanged<Offset>? onTap;
+
   /// 두 손가락을 벌리거나 오므릴 때: (배율 변화, 두 손가락의 가운데(화면 좌표), 가운데가 움직인 거리)
   final void Function(double factor, Offset focal, Offset pan)? onPinch;
 
@@ -92,6 +95,7 @@ class InkCanvas extends StatefulWidget {
     required this.onStylusSeen,
     this.onPinch,
     this.onScrollXBy,
+    this.onTap,
     this.underlay = const <Widget>[],
   });
 
@@ -109,6 +113,8 @@ class _InkCanvasState extends State<InkCanvas> {
   bool _pointerIsTouch = false;
   bool _scrolling = false; // 손가락 하나로 스크롤 중(펜 전용 모드)
   bool _erasing = false;
+  Offset? _tapAt; // 누르기 모드에서 처음 닿은 자리(종이 좌표)
+  double _tapMoved = 0; // 닿은 뒤 움직인 거리(많이 움직였으면 누른 것이 아니라 민 것)
   bool _twoFinger = false; // 두 손가락으로 밀거나 확대하는 중
   double? _pinchStart; // 두 손가락이 닿았을 때의 손가락 사이 거리
   bool _pinching = false; // 손가락 사이 거리가 충분히 달라져서 확대·축소로 보기 시작했는가
@@ -162,7 +168,15 @@ class _InkCanvasState extends State<InkCanvas> {
     _pointerIsTouch = isTouch;
     _scrolling = false;
     _erasing = false;
+    _tapAt = null;
 
+    if (widget.onTap != null) {
+      // 누르기 모드: 긋지 않는다. 그대로 떼면 누른 것, 밀면 스크롤
+      _tapAt = e.localPosition;
+      _tapMoved = 0;
+      _scrolling = true;
+      return;
+    }
     if (widget.penOnly && isTouch) {
       _scrolling = true;
       return;
@@ -208,6 +222,7 @@ class _InkCanvasState extends State<InkCanvas> {
     if (_touches.containsKey(e.pointer)) _touches[e.pointer] = e.position;
     if (e.pointer != _pointer) return;
     if (_scrolling) {
+      _tapMoved += e.delta.distance;
       widget.onScrollBy(-e.delta.dy);
       widget.onScrollXBy?.call(-e.delta.dx);
       return;
@@ -248,6 +263,9 @@ class _InkCanvasState extends State<InkCanvas> {
     _current = null;
     _eraserAt = null;
     final wasDrawing = !_scrolling && !_erasing;
+    final tapAt = _tapAt;
+    _tapAt = null;
+    if (tapAt != null && _tapMoved < 12) widget.onTap?.call(tapAt);
     _scrolling = false;
     _erasing = false;
     _repaintLive();

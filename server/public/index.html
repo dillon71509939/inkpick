@@ -186,7 +186,7 @@
         <aside id="doc" aria-label="문서">
           <header>
             <h2>문서</h2>
-            <div class="seg" id="doc-tabs" hidden><button data-doc="text" aria-pressed="true">글</button><button data-doc="ai" aria-pressed="false">AI 정리</button></div>
+            <div class="seg" id="doc-tabs"><button data-doc="text" aria-pressed="true">글</button><button data-doc="ai" aria-pressed="false">AI 정리</button><button data-doc="rec" aria-pressed="false">녹음</button></div>
             <button id="doc-copy" title="문서의 글을 복사합니다">복사</button>
             <button id="doc-save" title="마크다운 파일(.md)로 내려받습니다">내려받기</button>
           </header>
@@ -194,6 +194,16 @@
             <p id="doc-summary" hidden></p>
             <div id="doc-body"></div>
             <div id="doc-ai" hidden></div>
+            <div id="doc-rec" hidden>
+              <div id="rec-upload" hidden>
+                <button id="rec-pick" class="primary">녹음 파일 올려서 글로 바꾸기</button>
+                <input type="file" id="rec-file" accept="audio/*,.m4a,.mp3,.wav,.flac,.mp4" hidden>
+                <p class="muted" id="rec-quota"></p>
+              </div>
+              <div id="rec-jobs"></div>
+              <div id="rec-list"></div>
+              <p id="rec-empty" class="muted" hidden>아직 녹음이 없습니다.<br>앱에서 녹음하면 글로 바뀐 내용이 여기에 보입니다. 가지고 있는 녹음 파일을 올려서 글로 바꿀 수도 있습니다.</p>
+            </div>
             <p id="doc-empty" hidden>아직 글이 없습니다.<br>앱에서 손으로 쓰면 인식된 글이 여기에 쌓입니다. 웹에서는 <kbd>T</kbd>를 누르고 종이를 눌러 바로 칠 수 있습니다.</p>
             <section id="events" hidden>
               <h3>이 노트에서 찾은 날짜</h3>
@@ -283,6 +293,10 @@
       <div class="row"><span>서버 버전</span><span class="val" id="server-version"></span></div>
     </div>
     <p class="foot">손글씨를 글로 바꾸는 일, 일정 등록, 시간표, 플래너는 앱에서 합니다. 웹은 노트를 문서로 보고, 정리하고, 같이 고치는 곳입니다.</p>
+    <div id="admin-entry" hidden>
+      <h3>관리</h3>
+      <div class="group"><button class="row go" id="open-admin"><span>사용자와 사용량</span><i aria-hidden="true">›</i></button></div>
+    </div>
     <h3>로그인</h3>
     <div class="group">
       <button class="row act" id="logout">로그아웃</button>
@@ -291,6 +305,23 @@
     <p class="foot">폰을 잃어버렸거나 남의 컴퓨터에서 로그아웃을 잊었을 때 “모든 기기에서 로그아웃”을 누르세요. 앱과 다른 브라우저의 로그인이 모두 풀립니다.</p>
     <div class="group"><button class="row act danger" id="delete-account">계정 삭제</button></div>
     <p class="foot">서버에 있는 노트와 계정 정보를 모두 지웁니다. 되돌릴 수 없습니다. 앱을 설치한 기기 안의 노트는 그 기기에 남습니다.</p>
+  </div>
+</dialog>
+<!-- 관리자 창(관리자로 지정된 계정에만 보인다) -->
+<dialog id="admin" class="sheetdlg wide" aria-labelledby="admin-title">
+  <form method="dialog" class="dialog-head">
+    <h2 id="admin-title">사용자와 사용량</h2>
+    <button type="button" id="admin-refresh" class="done">새로 고침</button>
+    <button class="done">완료</button>
+  </form>
+  <div class="dlg-body">
+    <div id="admin-totals" class="stats"></div>
+    <h3>사용자</h3>
+    <input id="admin-search" type="search" placeholder="이름이나 이메일로 찾기" aria-label="사용자 찾기">
+    <div class="tablewrap"><table id="admin-users"><thead><tr><th>사용자</th><th>노트</th><th>저장</th><th>이번 달 변환</th><th>마지막 사용</th><th></th></tr></thead><tbody></tbody></table></div>
+    <h3>최근 녹음 변환</h3>
+    <div class="tablewrap"><table id="admin-jobs"><thead><tr><th>때</th><th>사용자</th><th>길이</th><th>상태</th></tr></thead><tbody></tbody></table></div>
+    <p class="foot">노트의 내용은 여기에서 볼 수 없습니다. 차단하면 그 계정은 로그인과 동기화가 막히고, 노트는 지워지지 않습니다.</p>
   </div>
 </dialog>
 <script type="module" src="app.js"></script>

@@ -40,6 +40,7 @@ const state = {
   drawing: null, // 긋고 있는 획
   query: '',
   images: new Map(), // 노트 id → (그림 id → { x, y, w, h, src })
+  recs: new Map(), // 노트 id → (녹음 id → { at, dur, title, segs, summary })
   extent: { w: 0, h: 0 }, // 끝까지 밀어서 더 펼친 종이 크기(이 노트를 보는 동안만)
   zoom: 1, // 종이를 보는 배율(0.25~4). 좌표는 늘 종이 기준이라 필기와 동기화에는 영향이 없다
   docTab: 'text', // 문서 칸에서 보는 것: 글(text) 또는 앱이 만든 AI 정리본(ai)
@@ -136,7 +137,7 @@ async function push() {
   try {
     // 글 줄은 "서버가 마지막으로 알던 글"(base)을 같이 보낸다. 그 사이 다른 사람이 고쳤으면 서버가 둘을 합친다
     const records = batch.map((r) => (r.kind === 'line' && !r.deleted ? { ...r, base: state.lineBase.get(r.id) ?? '' } : r));
-    const { applied } = await api('POST', '/api/sync', { device: DEVICE, caps: ['image'], records });
+    const { applied } = await api('POST', '/api/sync', { device: DEVICE, caps: ['image', 'rec'], records });
     for (const a of applied ?? []) state.acked.set(`${a.kind}/${a.id}`, a.seq);
     for (const r of batch) {
       // 이제 서버는 내가 보낸 글까지 알고 있다
@@ -185,7 +186,7 @@ function pull() {
 async function pullOnce() {
   try {
     for (;;) {
-      const { records, more, shares } = await api('GET', `/api/sync?since=${state.since}&limit=1000&caps=image`);
+      const { records, more, shares } = await api('GET', `/api/sync?since=${state.since}&limit=1000&caps=image,rec`);
       for (const r of records) {
         applyRemote(r);
         state.since = Math.max(state.since, r.seq);
@@ -210,6 +211,7 @@ function applyShares(shares) {
     state.strokes.delete(id);
     state.lines.delete(id);
     state.images.delete(id);
+    state.recs.delete(id);
     state.queue = state.queue.filter((r) => r.id !== id && r.noteId !== id); // 보내려던 것도 버린다
     if (state.current === id) {
       state.current = null;
@@ -270,6 +272,7 @@ function applyRemote(r) {
       state.strokes.delete(r.id);
       state.lines.delete(r.id);
       state.images.delete(r.id);
+      state.recs.delete(r.id);
       if (state.current === r.id) state.current = null;
     } else state.notes.set(r.id, r.data);
   } else if (r.kind === 'folder') {
@@ -283,6 +286,10 @@ function applyRemote(r) {
     const map = bucket(state.images, r.noteId);
     if (r.deleted) map.delete(r.id);
     else if (isImageData(r.data)) map.set(r.id, r.data);
+  } else if (r.kind === 'rec' && r.noteId) {
+    const map = bucket(state.recs, r.noteId);
+    if (r.deleted) map.delete(r.id);
+    else if (r.data && Array.isArray(r.data.segs)) map.set(r.id, r.data);
   } else if (r.kind === 'line' && r.noteId) {
     const map = bucket(state.lines, r.noteId);
     const row = Number(r.id.slice(r.id.lastIndexOf(':') + 1));
@@ -323,6 +330,7 @@ async function connect() {
     ws.onmessage = (e) => {
       const msg = JSON.parse(e.data);
       if (msg.type === 'presence') return void onPresence(msg);
+      if (msg.type === 'stt') return void checkRecJobs(); // 맡긴 녹음 변환이 끝났다
       if (msg.type === 'shares') return void pull(); // 초대받았거나, 내보내졌거나, 누가 들어왔다
       if (msg.latest > state.since && msg.device !== DEVICE) pull();
       else if (msg.type === 'hello') pull();
@@ -407,6 +415,8 @@ async function enter(user) {
   $('who-name').textContent = user.name || (user.email || '').split('@')[0];
   $('avatar').textContent = initialOf(user);
   connect();
+  loadSttInfo();
+  watchRecJobs();
   const token = sessionStorage.getItem('inkpick.join');
   sessionStorage.removeItem('inkpick.join');
   if (!token) return void pull();
@@ -1680,10 +1690,22 @@ function renderLines() {
     label.textContent = 'AI 한 줄 요약';
     $('doc-summary').replaceChildren(label, summary);
   }
-  $('doc-tabs').hidden = !tidy;
-  if (!tidy) state.docTab = 'text';
+  if (!tidy && state.docTab === 'ai') state.docTab = 'text';
   const ai = state.docTab === 'ai';
-  for (const b of $('doc-tabs').children) b.setAttribute('aria-pressed', String((b.dataset.doc === 'ai') === ai));
+  const rec = state.docTab === 'rec';
+  const recCount = state.recs.get(id)?.size ?? 0;
+  for (const b of $('doc-tabs').children) {
+    b.setAttribute('aria-pressed', String(b.dataset.doc === state.docTab));
+    if (b.dataset.doc === 'ai') b.hidden = !tidy;
+    if (b.dataset.doc === 'rec') b.textContent = recCount ? `녹음 ${recCount}` : '녹음';
+  }
+  $('doc-summary').hidden = !summary || rec;
+  $('doc-copy').hidden = $('doc-save').hidden = rec;
+  $('doc-rec').hidden = !rec;
+  if (rec) {
+    $('doc-body').hidden = $('doc-ai').hidden = $('doc-empty').hidden = true;
+    return void renderRecs();
+  }
   $('doc-body').hidden = ai;
   $('doc-ai').hidden = !ai;
   if (ai) {
@@ -2170,6 +2192,304 @@ $('doc-save').onclick = () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
 $('open-help').onclick = () => $('help').showModal();
+
+// ------------------------------------------------------------ 녹음(글로 바뀐 내용 보기, 파일 올려서 바꾸기)
+const clock = (ms) => {
+  const t = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = String(t % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
+};
+const recAudio = new Map(); // 녹음 id → 이 브라우저에서 올린 파일의 주소(새로 고치면 사라진다)
+const REC_JOBS = 'inkpick.recjobs';
+const recJobs = () => { try { return JSON.parse(localStorage.getItem(REC_JOBS) || '[]'); } catch { return []; } };
+const saveRecJobs = (jobs) => { try { localStorage.setItem(REC_JOBS, JSON.stringify(jobs)); } catch {} };
+let sttInfo = null; // 서버가 알려 준 변환 한도
+let recTimer = null;
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function renderRecs() {
+  const id = state.current;
+  const editable = canEdit(id);
+  const recs = [...(state.recs.get(id)?.entries() || [])].sort((a, b) => b[1].at - a[1].at);
+  const jobs = recJobs().filter((j) => j.noteId === id);
+  $('rec-upload').hidden = !editable || !sttInfo?.enabled;
+  if (sttInfo?.enabled) {
+    const left = Math.max(0, Math.floor((sttInfo.limitSeconds - sttInfo.usedSeconds) / 60));
+    $('rec-quota').textContent = `이번 달 남은 변환 시간 ${left}분 · 파일 하나는 ${Math.floor(sttInfo.maxBytes / 1048576)}MB, ${Math.floor(sttInfo.maxSeconds / 60)}분까지 · 올린 파일은 서버에 남지 않습니다`;
+  }
+  $('rec-jobs').replaceChildren(
+    ...jobs.map((j) => {
+      const row = el('div', { className: j.error ? 'rec-job fail' : 'rec-job' });
+      if (!j.error) row.append(el('i', { className: 'spin' }));
+      row.append(el('span', { textContent: j.error ? `${j.title}: ${j.error}` : `${j.title} · 글로 바꾸는 중입니다. 긴 녹음은 몇 분 걸립니다.` }));
+      if (j.error) row.append(el('button', { textContent: '닫기', onclick: () => (saveRecJobs(recJobs().filter((x) => x.id !== j.id)), renderRecs()) }));
+      return row;
+    }),
+  );
+  $('rec-empty').hidden = recs.length > 0 || jobs.length > 0;
+  const openNow = new Set([...$('rec-list').querySelectorAll('details[open]')].map((d) => d.dataset.id));
+  $('rec-list').replaceChildren(
+    ...recs.map(([recId, r], index) => {
+      const box = el('details', { className: 'rec' });
+      box.dataset.id = recId;
+      box.open = openNow.has(recId) || (openNow.size === 0 && index === 0);
+      const when = new Date(r.at);
+      const meta = `${when.getMonth() + 1}/${when.getDate()} ${String(when.getHours()).padStart(2, '0')}:${String(when.getMinutes()).padStart(2, '0')} · ${clock(r.dur)} · ${r.segs.length ? `${r.segs.length}마디` : '글 없음'}`;
+      box.append(el('summary', {}, el('b', { textContent: r.title || '녹음' }), el('span', { textContent: meta })));
+      const text = () => r.segs.map((g) => `[${clock(g.s)}] ${g.t}`).join('\n');
+      const tools = el('div', { className: 'rec-tools' });
+      if (r.segs.length) {
+        const copy = el('button', { textContent: '글 복사' });
+        copy.onclick = async () => {
+          try { await navigator.clipboard.writeText(text()); copy.textContent = '복사했습니다'; } catch { copy.textContent = '복사하지 못했습니다'; }
+          setTimeout(() => (copy.textContent = '글 복사'), 1500);
+        };
+        const save = el('button', { textContent: '내려받기' });
+        save.onclick = () => {
+          const a = el('a', { href: URL.createObjectURL(new Blob([`# ${r.title || '녹음'}\n\n${r.summary ? `${r.summary}\n\n` : ''}${text()}\n`], { type: 'text/plain;charset=utf-8' })) });
+          a.download = `${(r.title || '녹음').replace(/[\\/:*?"<>|]/g, ' ').trim()}.txt`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        };
+        tools.append(copy, save);
+      }
+      if (editable) {
+        tools.append(
+          el('button', { textContent: '이름 바꾸기', onclick: () => {
+            const title = prompt('녹음 이름', r.title || '');
+            if (title == null || !title.trim()) return;
+            putRec(id, recId, { ...r, title: title.trim().slice(0, 60) });
+          } }),
+          el('button', { textContent: '지우기', className: 'danger', onclick: () => {
+            if (!confirm(`"${r.title || '녹음'}"의 글을 지울까요? 앱에 있는 녹음 파일도 같이 지워집니다. 되돌릴 수 없습니다.`)) return;
+            state.recs.get(id)?.delete(recId);
+            enqueue({ kind: 'rec', id: recId, noteId: id, deleted: true });
+            renderLines();
+          } }),
+        );
+      }
+      box.append(tools);
+      const src = recAudio.get(recId);
+      const audio = src ? el('audio', { controls: true, src, preload: 'metadata' }) : null;
+      if (audio) box.append(audio);
+      if (r.summary) box.append(el('div', { className: 'rec-sum', textContent: r.summary }));
+      const segs = el('div', { className: 'rec-segs' });
+      const rows = r.segs.map((g) => {
+        const row = el(audio ? 'button' : 'div', { className: 'rec-seg' }, el('time', { textContent: clock(g.s) }), el('span', { textContent: g.sp == null ? g.t : `화자 ${g.sp + 1}  ${g.t}` }));
+        if (audio) row.onclick = () => ((audio.currentTime = g.s / 1000), audio.play());
+        return row;
+      });
+      segs.append(...rows);
+      if (audio) {
+        // 듣는 동안 지금 말하는 마디를 표시한다
+        audio.ontimeupdate = () => {
+          const ms = audio.currentTime * 1000;
+          let now = -1;
+          for (let i = 0; i < r.segs.length && r.segs[i].s <= ms; i++) now = i;
+          rows.forEach((row, i) => row.classList.toggle('now', i === now));
+        };
+      }
+      box.append(segs);
+      return box;
+    }),
+  );
+}
+
+function putRec(noteId, recId, data) {
+  bucket(state.recs, noteId).set(recId, data);
+  enqueue({ kind: 'rec', id: recId, noteId, data });
+  renderLines();
+}
+
+async function loadSttInfo() {
+  try {
+    sttInfo = await api('GET', '/api/stt');
+  } catch {
+    sttInfo = null;
+  }
+  if (state.current && state.docTab === 'rec') renderRecs();
+}
+
+/** 올릴 파일의 길이(초). 브라우저가 못 읽는 형식이면 0(서버가 크기로 어림한다). */
+const audioSeconds = (file) =>
+  new Promise((resolve) => {
+    const a = new Audio();
+    const url = URL.createObjectURL(file);
+    const done = (v) => (URL.revokeObjectURL(url), resolve(Number.isFinite(v) && v > 0 ? Math.ceil(v) : 0));
+    a.onloadedmetadata = () => done(a.duration);
+    a.onerror = () => done(0);
+    setTimeout(() => done(0), 8000);
+    a.src = url;
+  });
+
+$('rec-pick').onclick = () => $('rec-file').click();
+$('rec-file').onchange = async () => {
+  const file = $('rec-file').files[0];
+  $('rec-file').value = '';
+  const noteId = state.current;
+  if (!file || !noteId || !canEdit(noteId)) return;
+  if (sttInfo && file.size > sttInfo.maxBytes) return void alert(`파일이 너무 큽니다. ${Math.floor(sttInfo.maxBytes / 1048576)}MB까지 올릴 수 있습니다.`);
+  const seconds = await audioSeconds(file);
+  const minutes = Math.max(1, Math.ceil(seconds / 60));
+  if (!confirm(`"${file.name}"${seconds ? ` (${minutes}분)` : ''}을 글로 바꿀까요?\n\n녹음은 음성 인식 서비스로 전송되고 서버에는 남지 않습니다. 말한 사람의 허락을 받은 녹음만 올려 주세요.`)) return;
+  const b = $('rec-pick');
+  b.disabled = true;
+  b.textContent = '올리는 중…';
+  try {
+    // 과목(폴더) 이름을 알려 주면 그 낱말을 더 잘 알아듣는다
+    const kw = [...state.folders.values()].map((f) => (f.name || '').trim()).filter(Boolean).slice(0, 50).join(',');
+    const res = await fetch(`/api/stt?seconds=${seconds}${kw ? `&kw=${encodeURIComponent(kw)}` : ''}`, {
+      method: 'POST',
+      headers: { 'content-type': file.type || 'audio/mp4', authorization: `Bearer ${state.token}` },
+      body: file,
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.error || `올리지 못했습니다 (${res.status})`);
+    const recId = newId();
+    recAudio.set(recId, URL.createObjectURL(file));
+    saveRecJobs([...recJobs(), { id: json.id, recId, noteId, title: file.name.replace(/\.[^.]+$/, '').slice(0, 60), at: file.lastModified || Date.now(), dur: seconds * 1000 }]);
+    watchRecJobs();
+  } catch (e) {
+    alert(e.message);
+  }
+  b.disabled = false;
+  b.textContent = '녹음 파일 올려서 글로 바꾸기';
+  loadSttInfo();
+  renderRecs();
+};
+
+/** 맡겨 둔 변환이 끝났는지 묻고, 끝난 것은 녹음 기록으로 만든다. */
+let recChecking = false;
+async function checkRecJobs() {
+  if (recChecking || !state.token) return;
+  recChecking = true;
+  try {
+    for (const j of recJobs()) {
+      if (j.error) continue;
+      let res;
+      try {
+        res = await api('GET', `/api/stt/${j.id}`);
+      } catch {
+        if (Date.now() - (j.since ?? (j.since = Date.now())) < 4 * 3600_000) continue; // 잠깐 안 되는 것이면 다음에 다시 묻는다
+        res = { status: 'error', error: '결과를 받지 못했습니다.' };
+      }
+      if (res.status === 'working') continue;
+      const rest = recJobs().filter((x) => x.id !== j.id);
+      if (res.status === 'done' && res.segments?.length && state.notes.has(j.noteId) && canEdit(j.noteId)) {
+        saveRecJobs(rest);
+        const dur = Math.max(j.dur || 0, ...res.segments.map((g) => g.e));
+        putRec(j.noteId, j.recId, { at: j.at, dur, title: j.title, summary: '', segs: res.segments });
+      } else {
+        saveRecJobs([...rest, { ...j, error: res.status === 'done' ? '말소리를 찾지 못했습니다.' : res.error || '글로 바꾸지 못했습니다.' }]);
+      }
+    }
+  } finally {
+    recChecking = false;
+  }
+  if (!recJobs().some((j) => !j.error)) (clearInterval(recTimer), (recTimer = null));
+  if (state.current && state.docTab === 'rec') renderRecs();
+  loadSttInfo();
+}
+function watchRecJobs() {
+  if (!recTimer && recJobs().some((j) => !j.error)) recTimer = setInterval(checkRecJobs, 5000);
+}
+
+// ------------------------------------------------------------ 관리자 창
+let adminData = null;
+const ago = (ms) => {
+  if (!ms) return '-';
+  const m = Math.floor((Date.now() - ms) / 60000);
+  if (m < 1) return '방금';
+  if (m < 60) return `${m}분 전`;
+  if (m < 1440) return `${Math.floor(m / 60)}시간 전`;
+  return `${Math.floor(m / 1440)}일 전`;
+};
+function renderAdmin() {
+  if (!adminData) return;
+  const mb = (n) => `${(n / 1048576).toFixed(n < 10485760 ? 1 : 0)}MB`;
+  const { users, jobs, totals, server } = adminData;
+  const defaultLimit = Math.round(server.stt.monthlySeconds / 60);
+  const stat = (value, label) => el('div', {}, el('b', { textContent: value }), el('span', { textContent: label }));
+  $('admin-totals').replaceChildren(
+    stat(String(totals.users), '사용자'),
+    stat(String(users.filter((u) => Date.now() - (u.lastSeen || 0) < 7 * 86400_000).length), '최근 7일 사용'),
+    stat(mb(totals.bytes), '저장 공간'),
+    stat(`${Math.round(totals.sttSeconds / 60)}분`, '이번 달 변환'),
+    stat(String(server.online), '지금 접속'),
+    stat(server.stt.enabled ? '켜짐' : '꺼짐', '음성 인식'),
+    stat(String(server.version).slice(0, 7), `서버 · ${ago(server.startedAt)} 시작`),
+  );
+  const q = $('admin-search').value.trim().toLowerCase();
+  $('admin-users').tBodies[0].replaceChildren(
+    ...users
+      .filter((u) => !q || `${u.name} ${u.email}`.toLowerCase().includes(q))
+      .map((u) => {
+        const limit = u.sttLimitMin ?? defaultLimit;
+        const act = el('td');
+        const self = u.id === state.user?.id;
+        act.append(
+          el('button', { textContent: '한도', title: '이 사용자의 한 달 변환 한도(분)를 바꿉니다', onclick: async () => {
+            const typed = prompt(`${u.email}의 한 달 변환 한도(분). 비우면 기본값(${defaultLimit}분)으로 돌아갑니다.`, u.sttLimitMin ?? '');
+            if (typed == null) return;
+            const value = typed.trim() === '' ? null : Number(typed);
+            if (value !== null && !(Number.isInteger(value) && value >= 0 && value <= 100000)) return void alert('0 이상의 숫자를 넣어 주세요.');
+            await adminSet(u.id, { sttLimitMin: value });
+          } }),
+        );
+        if (!self) {
+          act.append(
+            el('button', { textContent: u.blocked ? '차단 풀기' : '차단', className: u.blocked ? '' : 'danger', onclick: async () => {
+              if (!u.blocked && !confirm(`${u.email} 계정을 차단할까요? 로그인과 동기화가 막힙니다. 노트는 지워지지 않습니다.`)) return;
+              await adminSet(u.id, { blocked: !u.blocked });
+            } }),
+          );
+        }
+        const tr = el(
+          'tr',
+          { className: u.blocked ? 'blocked' : '' },
+          el('td', {}, u.name || '(이름 없음)', el('small', { textContent: `${u.email}${u.blocked ? ' · 차단됨' : ''}` })),
+          el('td', { className: 'num', textContent: String(u.notes) }),
+          el('td', { className: 'num', textContent: mb(u.bytes) }),
+          el('td', { className: 'num', textContent: `${Math.round(u.sttSeconds / 60)} / ${limit}분` }),
+          el('td', { textContent: ago(u.lastSeen || u.createdAt) }),
+          act,
+        );
+        return tr;
+      }),
+  );
+  const label = { working: '바꾸는 중', done: '끝남', error: '실패' };
+  $('admin-jobs').tBodies[0].replaceChildren(
+    ...(jobs.length ? jobs : [null]).map((j) =>
+      j
+        ? el('tr', {}, el('td', { textContent: ago(j.createdAt) }), el('td', { textContent: j.email }), el('td', { className: 'num', textContent: clock(j.seconds * 1000) }), el('td', { textContent: `${label[j.status] || j.status}${j.error ? ` · ${j.error}` : ''}` }))
+        : el('tr', {}, el('td', { colSpan: 4, textContent: '아직 없습니다.' })),
+    ),
+  );
+}
+async function loadAdmin() {
+  try {
+    adminData = await api('GET', '/api/admin/overview');
+    renderAdmin();
+  } catch (e) {
+    alert(`불러오지 못했습니다: ${e.message}`);
+  }
+}
+async function adminSet(id, change) {
+  try {
+    await api('POST', `/api/admin/users/${id}`, change);
+  } catch (e) {
+    alert(`바꾸지 못했습니다: ${e.message}`);
+  }
+  loadAdmin();
+}
+$('open-admin').onclick = () => ($('settings').close(), $('admin').showModal(), loadAdmin());
+$('admin-refresh').onclick = loadAdmin;
+$('admin-search').oninput = renderAdmin;
 for (const b of $('doc-tabs').children) b.onclick = () => ((state.docTab = b.dataset.doc), renderLines());
 // 설명서의 탭: 웹, 앱, 단축키
 for (const b of $('guide-tabs').children) {
@@ -2248,6 +2568,7 @@ $('open-settings').onclick = async () => {
   try {
     const me = await api('GET', '/api/me');
     const mb = (n) => (n / 1048576).toFixed(n < 10485760 ? 2 : 0);
+    $('admin-entry').hidden = !me.admin;
     const { used, quota } = me.usage;
     $('usage-text').textContent = quota ? `${mb(quota)}MB 가운데 ${mb(used)}MB 사용` : `${mb(used)}MB 사용`;
     $('usage-bar').hidden = !quota;

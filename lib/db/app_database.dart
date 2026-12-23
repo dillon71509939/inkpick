@@ -1,7 +1,9 @@
+import 'dart:convert';
 // sqflite 로컬 DB. 모든 데이터는 먼저 기기 안에 저장한다. 로그인하면 동기화가 이 DB와 서버를 맞춘다(services/sync_service.dart).
 import 'package:sqflite/sqflite.dart';
 
 import '../models/models.dart';
+import '../models/rec.dart';
 
 class AppDatabase {
   AppDatabase._();
@@ -15,7 +17,7 @@ class AppDatabase {
     final dir = await getDatabasesPath();
     final opened = await openDatabase(
       '$dir/inkpick_v2.db',
-      version: 7,
+      version: 8,
       onUpgrade: (Database d, int oldVersion, int newVersion) async {
         // 1 → 2 (v1.0): 정리 문서, 일정 완료 표시, 일정이 나온 줄 번호
         if (oldVersion < 2) {
@@ -58,6 +60,10 @@ class AppDatabase {
         // 6 → 7 (v1.10): 노트에 붙인 그림
         if (oldVersion < 7) {
           await d.execute(_createImages);
+        }
+        // 7 → 8 (v1.11): 녹음 기록
+        if (oldVersion < 8) {
+          await d.execute(_createRecs);
         }
       },
       onCreate: (Database d, int version) async {
@@ -118,6 +124,7 @@ class AppDatabase {
             created_at INTEGER NOT NULL)''');
         await d.execute(_createShadow);
         await d.execute(_createImages);
+        await d.execute(_createRecs);
       },
     );
     _db = opened;
@@ -146,6 +153,120 @@ class AppDatabase {
       src TEXT NOT NULL)''';
 
   /// [noteUid] 노트에 붙은 그림들
+  /// 녹음 기록. 글로 바뀐 결과(segs)는 길 수 있어서 노트 표와 따로 둔다. path·status·job_id·error는 이 기기에서만 쓴다.
+  static const String _createRecs = '''
+    CREATE TABLE IF NOT EXISTS note_rec (
+      id TEXT PRIMARY KEY,
+      note_uid TEXT NOT NULL,
+      at INTEGER NOT NULL,
+      dur INTEGER NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      segs TEXT NOT NULL DEFAULT '[]',
+      summary TEXT NOT NULL DEFAULT '',
+      path TEXT,
+      status TEXT NOT NULL DEFAULT 'idle',
+      job_id TEXT,
+      error TEXT)''';
+
+  static NoteRec _recOf(Map<String, Object?> row) {
+    final segs = <RecSeg>[];
+    try {
+      for (final j in jsonDecode((row['segs'] as String?) ?? '[]') as List) {
+        final g = RecSeg.fromJson(j);
+        if (g != null) segs.add(g);
+      }
+    } catch (_) {
+      // 깨진 값이면 글 없이 연다
+    }
+    return NoteRec(
+      id: row['id'] as String,
+      noteUid: row['note_uid'] as String,
+      at: row['at'] as int,
+      dur: row['dur'] as int,
+      title: (row['title'] as String?) ?? '',
+      summary: (row['summary'] as String?) ?? '',
+      segs: segs,
+      path: row['path'] as String?,
+      status: RecStatus.values.firstWhere((RecStatus v) => v.name == row['status'], orElse: () => RecStatus.idle),
+      jobId: row['job_id'] as String?,
+      error: row['error'] as String?,
+    );
+  }
+
+  /// 이 노트의 녹음들(오래된 것부터). 글이 길어 한 번에 읽으면 안드로이드의 한도(약 2MB)를 넘을 수 있어 하나씩 읽는다.
+  Future<List<NoteRec>> recsOf(String noteUid) async {
+    final d = await db;
+    final ids = await d.query('note_rec', columns: <String>['id'], where: 'note_uid = ?', whereArgs: <Object>[noteUid], orderBy: 'at');
+    return _readRecs(d, ids);
+  }
+
+  /// 모든 녹음 기록(동기화할 때 쓴다).
+  Future<List<NoteRec>> allRecs() async {
+    final d = await db;
+    return _readRecs(d, await d.query('note_rec', columns: <String>['id'], orderBy: 'at'));
+  }
+
+  Future<List<NoteRec>> _readRecs(Database d, List<Map<String, Object?>> ids) async {
+    final out = <NoteRec>[];
+    for (final row in ids) {
+      final rows = await d.query('note_rec', where: 'id = ?', whereArgs: <Object?>[row['id']]);
+      if (rows.isNotEmpty) out.add(_recOf(rows.first));
+    }
+    return out;
+  }
+
+  Future<NoteRec?> rec(String id) async {
+    final d = await db;
+    final rows = await d.query('note_rec', where: 'id = ?', whereArgs: <Object>[id]);
+    return rows.isEmpty ? null : _recOf(rows.first);
+  }
+
+  /// [notify]가 false면 "기기에서 바뀌었다"고 알리지 않는다(서버에서 받은 것을 적을 때).
+  Future<void> putRec(NoteRec r, {bool notify = true}) async {
+    final d = await db;
+    await d.insert(
+      'note_rec',
+      <String, Object?>{
+        'id': r.id,
+        'note_uid': r.noteUid,
+        'at': r.at,
+        'dur': r.dur,
+        'title': r.title,
+        'segs': jsonEncode(<Map<String, dynamic>>[for (final g in r.segs) g.toJson()]),
+        'summary': r.summary,
+        'path': r.path,
+        'status': r.status.name,
+        'job_id': r.jobId,
+        'error': r.error,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    if (notify) _changed();
+  }
+
+  /// 녹음 기록을 지운다. 지운 기록들의 녹음 파일 경로를 돌려준다(파일은 부른 쪽이 지운다).
+  Future<List<String>> deleteRecs({String? id, String? noteUid, bool notify = true}) async {
+    final d = await db;
+    final where = id != null ? 'id = ?' : 'note_uid = ?';
+    final args = <Object?>[id ?? noteUid];
+    final rows = await d.query('note_rec', columns: <String>['path'], where: where, whereArgs: args);
+    await d.delete('note_rec', where: where, whereArgs: args);
+    if (notify && rows.isNotEmpty) _changed();
+    return <String>[
+      for (final r in rows)
+        if (r['path'] is String && (r['path'] as String).isNotEmpty) r['path'] as String
+    ];
+  }
+
+  /// 녹음 파일 경로 전부(주인 없는 파일을 치울 때 견주어 본다).
+  Future<Set<String>> recPaths() async {
+    final d = await db;
+    return <String>{
+      for (final r in await d.query('note_rec', columns: <String>['path']))
+        if (r['path'] is String) r['path'] as String
+    };
+  }
+
   Future<List<NoteImage>> imagesOf(String noteUid) async {
     final d = await db;
     final out = <NoteImage>[];
@@ -462,6 +583,11 @@ class AppDatabase {
   /// 노트를 완전히 지운다(되살릴 수 없다). 보통은 [trashNotes]를 쓴다.
   Future<void> deleteNote(int id) async {
     final d = await db;
+    // 이 노트의 녹음 기록도 같이 지운다(녹음 파일은 다음에 앱을 켤 때 주인 없는 파일로 치워진다)
+    final uid = await d.query('note', columns: <String>['uid'], where: 'id = ?', whereArgs: [id]);
+    if (uid.isNotEmpty && uid.first['uid'] is String) {
+      await d.delete('note_rec', where: 'note_uid = ?', whereArgs: <Object?>[uid.first['uid']]);
+    }
     await d.delete('note', where: 'id = ?', whereArgs: [id]);
     await d.delete('suggestion_log', where: 'note_id = ?', whereArgs: [id]);
     await d.update('event', {'note_id': null}, where: 'note_id = ?', whereArgs: [id]);

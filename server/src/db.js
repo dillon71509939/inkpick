@@ -7,7 +7,11 @@
 import { DatabaseSync } from 'node:sqlite';
 
 /** 받을 수 있는 레코드 종류 */
-export const KINDS = new Set(['note', 'stroke', 'line', 'image', 'folder', 'event', 'slot']);
+export const KINDS = new Set(['note', 'stroke', 'line', 'image', 'rec', 'folder', 'event', 'slot']);
+/** 노트에 딸린 레코드(노트와 같이 공유되고, 노트가 지워지면 같이 지워진다) */
+export const NOTE_PARTS = new Set(['stroke', 'line', 'image', 'rec']);
+/** 나중에 생긴 종류. 이것을 안다고 밝힌(caps) 앱·웹에만 준다: 모르는 앱은 "없는 것"으로 착각해 지워 달라고 하기 때문이다 */
+export const OPTIONAL_KINDS = ['image', 'rec'];
 
 /** 한 번의 받기 응답에 담을 레코드 내용의 최대 크기(그림이 많아도 응답이 지나치게 커지지 않게). */
 export const MAX_PULL_BYTES = 6 * 1024 * 1024;
@@ -45,6 +49,9 @@ export function merge3(base, theirs, mine) {
 }
 
 /** 한 사람이 쓸 수 있는 양을 넘었을 때 */
+/** 시각(ms) → 'YYYY-MM' (한국 시간 기준으로 달을 나눈다) */
+export const monthOf = (ms = Date.now()) => new Date(ms + 9 * 3600_000).toISOString().slice(0, 7);
+
 export class QuotaError extends Error {}
 /** 가입할 수 있는 사람 수를 넘었을 때 */
 export class UserLimitError extends Error {}
@@ -104,6 +111,28 @@ export function openDb(path, limits = {}) {
     );
     CREATE INDEX IF NOT EXISTS member_email ON member(email);
 
+    -- 녹음을 글로 바꾸는 작업. 녹음 파일은 저장하지 않는다. 결과 글도 받아 간 뒤 하루가 지나면 지운다
+    CREATE TABLE IF NOT EXISTS stt_job (
+      id           TEXT PRIMARY KEY,
+      owner_id     INTEGER NOT NULL REFERENCES user(id),
+      status       TEXT NOT NULL,          -- 'working' | 'done' | 'error'
+      seconds      INTEGER NOT NULL,       -- 녹음 길이(쓴 시간으로 센다)
+      provider     TEXT NOT NULL DEFAULT '',
+      provider_id  TEXT NOT NULL DEFAULT '',
+      result       TEXT NOT NULL DEFAULT '',
+      error        TEXT NOT NULL DEFAULT '',
+      created_at   INTEGER NOT NULL,
+      finished_at  INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS stt_job_owner ON stt_job(owner_id, created_at);
+    -- 사람마다 달마다 쓴 변환 시간(초)
+    CREATE TABLE IF NOT EXISTS stt_usage (
+      owner_id INTEGER NOT NULL REFERENCES user(id),
+      month    TEXT NOT NULL,              -- '2026-12'
+      seconds  INTEGER NOT NULL,
+      PRIMARY KEY (owner_id, month)
+    );
+
     CREATE TABLE IF NOT EXISTS counter (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
     INSERT OR IGNORE INTO counter(name, value) VALUES ('seq', 0);
   `);
@@ -116,6 +145,9 @@ export function openDb(path, limits = {}) {
   addColumn('member', 'seen', 'INTEGER NOT NULL DEFAULT 0'); // 초대받은 사람이 노트를 실제로 열어 봤는가
   // 초대를 수락했는가. 이메일 초대는 0으로 시작하고, 수락해야 노트가 보인다(이 열이 생기기 전의 사람들은 수락한 것으로 친다)
   addColumn('member', 'accepted', 'INTEGER NOT NULL DEFAULT 1');
+  addColumn('user', 'blocked', 'INTEGER NOT NULL DEFAULT 0'); // 관리자가 막은 계정(로그인은 되지만 아무 요청도 받지 않는다)
+  addColumn('user', 'stt_limit_min', 'INTEGER'); // 이 사람만의 한 달 변환 한도(분). 비어 있으면 서버 기본값
+  addColumn('user', 'last_seen', 'INTEGER NOT NULL DEFAULT 0'); // 마지막으로 요청이 온 때
   return new Store(db, limits);
 }
 
@@ -157,13 +189,6 @@ export class Store {
           SELECT 1 FROM member m WHERE m.email = ?3 AND m.accepted = 1 AND m.owner_id = r.owner_id
             AND ((r.kind = 'note' AND r.id = m.note_id) OR r.note_id = m.note_id)))
         ORDER BY r.seq LIMIT ?4`),
-      // 그림을 모르는 예전 앱에게는 그림 레코드를 주지 않는다
-      sinceNoImage: db.prepare(`
-        SELECT r.* FROM record r
-        WHERE r.seq > ?2 AND r.kind != 'image' AND (r.owner_id = ?1 OR EXISTS (
-          SELECT 1 FROM member m WHERE m.email = ?3 AND m.accepted = 1 AND m.owner_id = r.owner_id
-            AND ((r.kind = 'note' AND r.id = m.note_id) OR r.note_id = m.note_id)))
-        ORDER BY r.seq LIMIT ?4`),
       latestShared: db.prepare(`
         SELECT COALESCE(MAX(r.seq), 0) AS latest FROM record r JOIN member m
           ON m.owner_id = r.owner_id AND ((r.kind = 'note' AND r.id = m.note_id) OR r.note_id = m.note_id)
@@ -195,6 +220,98 @@ export class Store {
 
   close() {
     this.db.close();
+  }
+
+  /** [skip]에 든 종류를 뺀 받기 쿼리(조합마다 한 번만 만든다). 종류 이름은 코드에 적힌 것만 들어온다. */
+  sinceQuery(skip) {
+    const key = skip.join(',');
+    this.sinceCache ??= new Map();
+    if (!this.sinceCache.has(key)) {
+      const not = skip.length ? `AND r.kind NOT IN (${skip.map((k) => `'${k}'`).join(',')})` : '';
+      this.sinceCache.set(
+        key,
+        this.db.prepare(`
+          SELECT r.* FROM record r
+          WHERE r.seq > ?2 ${not} AND (r.owner_id = ?1 OR EXISTS (
+            SELECT 1 FROM member m WHERE m.email = ?3 AND m.accepted = 1 AND m.owner_id = r.owner_id
+              AND ((r.kind = 'note' AND r.id = m.note_id) OR r.note_id = m.note_id)))
+          ORDER BY r.seq LIMIT ?4`),
+      );
+    }
+    return this.sinceCache.get(key);
+  }
+
+  // ------------------------------------------------------------ 녹음 변환
+  sttUsed(ownerId, month) {
+    return this.db.prepare('SELECT seconds FROM stt_usage WHERE owner_id = ? AND month = ?').get(ownerId, month)?.seconds ?? 0;
+  }
+
+  sttAdd(ownerId, month, seconds) {
+    this.db
+      .prepare('INSERT INTO stt_usage(owner_id, month, seconds) VALUES (?, ?, MAX(0, ?)) ON CONFLICT(owner_id, month) DO UPDATE SET seconds = MAX(0, seconds + ?)')
+      .run(ownerId, month, seconds, seconds);
+  }
+
+  sttCreate({ id, ownerId, seconds, provider }) {
+    this.db.prepare("INSERT INTO stt_job(id, owner_id, status, seconds, provider, created_at) VALUES (?, ?, 'working', ?, ?, ?)").run(id, ownerId, seconds, provider, Date.now());
+  }
+
+  sttJob(id) {
+    return this.db.prepare('SELECT * FROM stt_job WHERE id = ?').get(id);
+  }
+
+  sttSet(id, fields) {
+    const names = Object.keys(fields);
+    this.db.prepare(`UPDATE stt_job SET ${names.map((n) => `${n} = ?`).join(', ')} WHERE id = ?`).run(...names.map((n) => fields[n]), id);
+  }
+
+  sttWorking(ownerId) {
+    return this.db.prepare("SELECT COUNT(*) AS n FROM stt_job WHERE owner_id = ? AND status = 'working'").get(ownerId).n;
+  }
+
+  /** 오래된 작업 정리: 끝난 지 하루가 지난 결과 글을 지우고, 6시간 넘게 안 끝난 작업은 실패로 닫는다. */
+  sttSweep(now = Date.now()) {
+    this.db.prepare("UPDATE stt_job SET result = '' WHERE status = 'done' AND result != '' AND finished_at < ?").run(now - 24 * 3600_000);
+    const stuck = this.db.prepare("SELECT id, owner_id, seconds, created_at FROM stt_job WHERE status = 'working' AND created_at < ?").all(now - 6 * 3600_000);
+    for (const j of stuck) {
+      this.sttSet(j.id, { status: 'error', error: '시간이 너무 오래 걸려 멈췄습니다.', finished_at: now });
+      this.sttAdd(j.owner_id, monthOf(j.created_at), -j.seconds);
+    }
+    this.db.prepare('DELETE FROM stt_job WHERE created_at < ?').run(now - 60 * 24 * 3600_000);
+    return stuck.length;
+  }
+
+  // ------------------------------------------------------------ 관리자
+  touch(userId, now = Date.now()) {
+    this.db.prepare('UPDATE user SET last_seen = ? WHERE id = ? AND last_seen < ?').run(now, userId, now - 60_000);
+  }
+
+  /** 관리자 화면에 보여 줄 전체 현황. 노트 내용은 담지 않는다(수와 크기만). */
+  adminOverview(month) {
+    const users = this.db
+      .prepare(`
+        SELECT u.id, u.email, u.name, u.created_at AS createdAt, u.last_seen AS lastSeen, u.blocked, u.stt_limit_min AS sttLimitMin,
+          COALESCE((SELECT bytes FROM usage WHERE owner_id = u.id), 0) AS bytes,
+          (SELECT COUNT(*) FROM record r WHERE r.owner_id = u.id AND r.kind = 'note' AND r.deleted = 0) AS notes,
+          COALESCE((SELECT seconds FROM stt_usage s WHERE s.owner_id = u.id AND s.month = ?), 0) AS sttSeconds
+        FROM user u ORDER BY u.last_seen DESC, u.id DESC LIMIT 1000`)
+      .all(month)
+      .map((u) => ({ ...u, blocked: u.blocked === 1 }));
+    const jobs = this.db
+      .prepare(`
+        SELECT j.id, j.status, j.seconds, j.provider, j.error, j.created_at AS createdAt, j.finished_at AS finishedAt, u.email
+        FROM stt_job j JOIN user u ON u.id = j.owner_id ORDER BY j.created_at DESC LIMIT 30`)
+      .all();
+    const totals = this.db
+      .prepare("SELECT (SELECT COUNT(*) FROM user) AS users, (SELECT COUNT(*) FROM record WHERE deleted = 0) AS records, (SELECT COALESCE(SUM(bytes), 0) FROM usage) AS bytes, (SELECT COALESCE(SUM(seconds), 0) FROM stt_usage WHERE month = ?) AS sttSeconds")
+      .get(month);
+    return { users, jobs, totals };
+  }
+
+  adminSetUser(id, { blocked, sttLimitMin }) {
+    if (blocked !== undefined) this.db.prepare('UPDATE user SET blocked = ? WHERE id = ?').run(blocked ? 1 : 0, id);
+    if (sttLimitMin !== undefined) this.db.prepare('UPDATE user SET stt_limit_min = ? WHERE id = ?').run(sttLimitMin, id);
+    return this.user(id);
   }
 
   /** 구글 계정으로 사용자를 찾거나 만든다. */
@@ -470,6 +587,8 @@ export class Store {
     try {
       this.db.prepare('DELETE FROM record WHERE owner_id = ?').run(ownerId);
       this.db.prepare('DELETE FROM usage WHERE owner_id = ?').run(ownerId);
+      this.db.prepare('DELETE FROM stt_job WHERE owner_id = ?').run(ownerId);
+      this.db.prepare('DELETE FROM stt_usage WHERE owner_id = ?').run(ownerId);
       // 내가 공유한 것, 내가 공유받은 것도 모두 끊는다
       const email = this.emailOf(ownerId);
       this.db.prepare('DELETE FROM member WHERE owner_id = ?').run(ownerId);
@@ -484,8 +603,11 @@ export class Store {
   }
 
   /** [since]번 뒤에 바뀐 레코드를 번호 순서로. 지워진 것도 "지워졌다"는 표시로 온다. */
-  pull(ownerId, since, limit = 500, { images = false } = {}) {
-    let rows = (images ? this.q.since : this.q.sinceNoImage).all(ownerId, since, this.emailOf(ownerId), limit + 1);
+  pull(ownerId, since, limit = 500, { images = false, recs = false, caps = null } = {}) {
+    // 이 앱·웹이 안다고 밝히지 않은 종류는 주지 않는다
+    const known = new Set(caps ?? [...(images ? ['image'] : []), ...(recs ? ['rec'] : [])]);
+    const skip = OPTIONAL_KINDS.filter((k) => !known.has(k));
+    let rows = this.sinceQuery(skip).all(ownerId, since, this.emailOf(ownerId), limit + 1);
     let more = rows.length > limit;
     rows = rows.slice(0, limit);
     // 내용이 너무 크면 앞에서부터 담을 수 있는 만큼만 주고 "더 있다"고 알린다

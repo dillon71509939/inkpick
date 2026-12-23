@@ -455,3 +455,46 @@ kbd + kbd { margin-left: 3px; }
 #zoomer button:hover { background: var(--selected); }
 #zoom-reset { font-size: 12.5px !important; font-weight: 600; font-variant-numeric: tabular-nums; min-width: 52px !important; }
 @media (max-width: 720px) { #zoomer { right: 10px; top: 8px; } }
+
+/* ---------- 녹음(문서 칸의 세 번째 탭) ---------- */
+#doc-rec { display: grid; gap: 12px; }
+#rec-upload { display: grid; gap: 6px; justify-items: start; }
+#rec-upload .muted, #rec-empty { margin: 0; line-height: 1.6; }
+.rec-job { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--selected); font-size: 13.5px; }
+.rec-job.fail { background: color-mix(in srgb, var(--danger) 12%, var(--card)); }
+.rec-job .spin { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--rule); border-top-color: var(--primary); animation: spin 0.9s linear infinite; flex: none; }
+.rec-job button { margin-left: auto; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .rec-job .spin { animation: none; } }
+.rec { border: 1px solid var(--rule); border-radius: 14px; background: var(--card); overflow: hidden; }
+.rec > summary { list-style: none; cursor: pointer; padding: 11px 14px; display: grid; gap: 2px; }
+.rec > summary::-webkit-details-marker { display: none; }
+.rec > summary b { font-size: 15px; overflow-wrap: anywhere; }
+.rec > summary span { font-size: 12px; color: var(--muted); }
+.rec[open] > summary { border-bottom: 1px solid var(--rule); }
+.rec-tools { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px 0; }
+.rec-tools button { font-size: 12.5px; padding: 4px 10px; }
+.rec audio { display: block; width: calc(100% - 28px); margin: 10px 14px 0; height: 36px; }
+.rec-sum { margin: 10px 14px 0; padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--mark) 26%, var(--card)); font-size: 14px; line-height: 1.6; white-space: pre-wrap; }
+.rec-segs { padding: 8px 8px 12px; display: grid; gap: 1px; }
+.rec-seg { display: grid; grid-template-columns: 52px 1fr; gap: 6px; padding: 5px 6px; border-radius: 8px; font-size: 14.5px; line-height: 1.6; text-align: left; border: 0; background: none; color: inherit; font-family: inherit; }
+.rec-seg time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; padding-top: 2px; }
+button.rec-seg { cursor: pointer; }
+button.rec-seg:hover { background: var(--selected); }
+.rec-seg.now { background: color-mix(in srgb, var(--mark) 30%, var(--card)); }
+/* ---------- 관리자 창 ---------- */
+dialog.sheetdlg.wide { width: min(860px, calc(100vw - 24px)); }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+.stats div { background: var(--card); border-radius: 12px; padding: 12px 14px; display: grid; gap: 2px; }
+.stats b { font-size: 20px; font-variant-numeric: tabular-nums; }
+.stats span { font-size: 12px; color: var(--muted); }
+#admin-search { width: 100%; margin-bottom: 8px; }
+.tablewrap { overflow-x: auto; background: var(--card); border-radius: 12px; }
+.tablewrap table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.tablewrap th, .tablewrap td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--rule); white-space: nowrap; vertical-align: middle; }
+.tablewrap th { font-size: 11.5px; color: var(--muted); font-weight: 700; }
+.tablewrap tr:last-child td { border-bottom: 0; }
+.tablewrap td small { display: block; color: var(--muted); }
+.tablewrap td.num { font-variant-numeric: tabular-nums; }
+.tablewrap tr.blocked td { opacity: .55; }
+.tablewrap td button { font-size: 12px; padding: 3px 8px; margin-left: 4px; }

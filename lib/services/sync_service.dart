@@ -18,6 +18,7 @@ import 'package:google_sign_in/google_sign_in.dart';
 
 import '../db/app_database.dart';
 import '../models/models.dart';
+import '../models/rec.dart';
 import '../sync/sync_config.dart';
 import '../sync/sync_records.dart';
 
@@ -287,6 +288,51 @@ class SyncService {
       // 구글 쪽 로그아웃이 실패해도 이 앱에서는 이미 로그아웃됐다
     }
   }
+
+  // ------------------------------------------------------------ 녹음을 글로
+  /// 녹음 기록이 서버에서 온 것으로 바뀔 때마다 1씩 오른다(녹음 화면이 다시 읽는다).
+  final ValueNotifier<int> recRevision = ValueNotifier<int>(0);
+
+  /// 서버가 "변환이 끝났다"고 알려 온 작업 번호. 녹음 서비스가 듣고 결과를 받으러 간다.
+  final ValueNotifier<String> sttDone = ValueNotifier<String>('');
+
+  /// 변환을 쓸 수 있는지와 이번 달에 쓴 시간. 로그인하지 않았으면 null.
+  Future<Map<String, dynamic>?> sttInfo() async {
+    if (!signedIn) return null;
+    return _request('GET', '/api/stt');
+  }
+
+  /// 녹음 파일을 서버로 올려 변환을 맡긴다. 돌려주는 것은 작업 번호.
+  /// 파일은 통째로 읽지 않고 흘려 보낸다(한 시간짜리 녹음은 수십 MB다).
+  Future<String> sttSubmit(File file, {required int seconds, List<String> keywords = const <String>[]}) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    try {
+      final kw = keywords.where((String k) => k.trim().isNotEmpty).take(50).join(',');
+      final uri = Uri.parse('$kSyncServer/api/stt').replace(queryParameters: <String, String>{'seconds': '$seconds', if (kw.isNotEmpty) 'kw': kw});
+      final req = await client.postUrl(uri);
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_token');
+      req.headers.set(HttpHeaders.contentTypeHeader, 'audio/mp4');
+      req.contentLength = await file.length();
+      await req.addStream(file.openRead());
+      final res = await req.close().timeout(const Duration(minutes: 10));
+      final text = await res.transform(utf8.decoder).join();
+      Map<String, dynamic> json;
+      try {
+        json = Map<String, dynamic>.from(jsonDecode(text) as Map);
+      } catch (_) {
+        json = <String, dynamic>{};
+      }
+      if (res.statusCode != 200 || json['id'] is! String) {
+        throw SyncHttpException(res.statusCode, (json['error'] as String?) ?? '녹음을 올리지 못했습니다. (${res.statusCode})');
+      }
+      return json['id'] as String;
+    } finally {
+      client.close();
+    }
+  }
+
+  /// 변환 작업이 어떻게 됐는지 묻는다: {status: working | done | error, segments?, error?}
+  Future<Map<String, dynamic>> sttResult(String jobId) => _request('GET', '/api/stt/$jobId');
 
   // ------------------------------------------------------------ 필기 화면과의 약속
   /// 노트의 그림이 바뀐 횟수. 필기 화면이 "그림을 다시 읽어야 하나"를 이것으로 안다.
@@ -564,6 +610,7 @@ class SyncService {
     final local = <SyncRecord>[
       for (final s in subjects) folderRecord(s),
       for (final n in await _db.allNotes()) ...noteRecords(n, n.subjectId == null ? null : uidOfFolder[n.subjectId]),
+      for (final r in await _db.allRecs()) recRecord(r),
     ];
     final shadow = await _db.shadow();
     var changes = changesToPush(local, shadow);
@@ -600,6 +647,7 @@ class SyncService {
       final batch = changes.sublist(i, i + 400 > changes.length ? changes.length : i + 400);
       await _request('POST', '/api/sync', body: <String, dynamic>{
         'device': _device,
+        'caps': const <String>['image', 'rec'], // 이 앱이 아는 종류(서버는 안다고 밝힌 종류만 주고받는다)
         'records': <Map<String, dynamic>>[
           for (final r in batch)
             <String, dynamic>{
@@ -627,7 +675,7 @@ class SyncService {
 
     // ---- 2) 받기
     while (true) {
-      final res = await _request('GET', '/api/sync?since=$_since&limit=1000&caps=image');
+      final res = await _request('GET', '/api/sync?since=$_since&limit=1000&caps=image,rec');
       final records = <SyncRecord>[
         for (final j in (res['records'] as List? ?? const <Object?>[])) SyncRecord.fromJson(Map<String, dynamic>.from(j as Map))
       ];
@@ -663,9 +711,43 @@ class SyncService {
       _imageVersion[uid] = (_imageVersion[uid] ?? 0) + 1;
       _open[uid]?.onChange(); // 열려 있는 필기 화면이 그림을 다시 읽게 한다
     }
+    // ---- 녹음 기록: 글로 바뀐 결과와 제목·요약을 받는다. 이 기기의 녹음 파일과 진행 상태는 그대로 둔다
+    final recNotes = <String>{};
+    final recSet = <({String kind, String id, String? noteUid, String hash})>[];
+    final recRemove = <String>[];
+    for (final r in all) {
+      if (r.kind != 'rec') continue;
+      final uid = r.noteId;
+      if (r.deleted) {
+        for (final path in await _db.deleteRecs(id: r.id, notify: false)) {
+          try {
+            await File(path).delete();
+          } catch (_) {
+            // 이미 없으면 그만이다
+          }
+        }
+        recRemove.add(r.key);
+      } else if (uid != null) {
+        final incoming = NoteRec.fromData(r.id, uid, r.data);
+        if (incoming == null) continue;
+        final mine = await _db.rec(r.id);
+        if (mine != null) {
+          mine.takeShared(incoming);
+          await _db.putRec(mine, notify: false);
+        } else {
+          await _db.putRec(incoming, notify: false);
+        }
+        recSet.add((kind: r.kind, id: r.id, noteUid: uid, hash: r.hash));
+      }
+      if (uid != null) recNotes.add(uid);
+    }
+    if (recSet.isNotEmpty || recRemove.isNotEmpty) {
+      await _db.updateShadow(set: recSet, remove: recRemove);
+      recRevision.value++;
+    }
     final records = [
       for (final r in all)
-        if (r.kind != 'image') r
+        if (r.kind != 'image' && r.kind != 'rec') r
     ];
     if (records.isEmpty) return;
     var dirty = false; // DB가 실제로 바뀌었는가
@@ -813,6 +895,10 @@ class SyncService {
             final m = Map<String, dynamic>.from(jsonDecode(message as String) as Map);
             if (m['type'] == 'presence') {
               _onPresence(m);
+              return;
+            }
+            if (m['type'] == 'stt') {
+              sttDone.value = '${m['id']}'; // 맡긴 녹음 변환이 끝났다
               return;
             }
             if (m['type'] == 'shares') {
