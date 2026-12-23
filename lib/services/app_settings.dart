@@ -15,6 +15,7 @@ class AppSettings {
   String llmApiKey; // 사용자가 직접 넣은 Gemini API 키(이 기기에만 저장)
   String llmModel; // 사용할 모델 이름
   String userName; // 홈 인사말에 쓰는 이름(비워 둘 수 있음)
+  bool serverLlm = false; // 로그인한 계정으로 서버의 AI를 쓸 수 있는가(저장하는 값이 아니라 읽을 때 채운다)
 
   AppSettings({
     this.suggestEnabled = true,
@@ -35,7 +36,15 @@ class AppSettings {
   bool get hasBuiltInKey => LlmService.builtInKey.isNotEmpty;
 
   /// 실제로 쓸 키: 사용자가 넣은 키가 있으면 그것, 없으면 앱에 들어 있는 키
-  String get effectiveLlmKey => llmApiKey.trim().isNotEmpty ? llmApiKey.trim() : LlmService.builtInKey;
+  /// 둘 다 없고 로그인한 계정으로 서버의 AI를 쓸 수 있으면 "서버에게 맡긴다"는 표시를 돌려준다.
+  String get effectiveLlmKey {
+    if (llmApiKey.trim().isNotEmpty) return llmApiKey.trim();
+    if (LlmService.builtInKey.isNotEmpty) return LlmService.builtInKey;
+    return serverLlm ? LlmService.serverKey : '';
+  }
+
+  /// 내 키 없이 로그인한 계정으로 AI를 쓰는 중인가
+  bool get usesServerLlm => effectiveLlmKey == LlmService.serverKey;
 
   /// LLM을 실제로 쓸 수 있는 상태인가(켜져 있고 키가 있음)
   bool get llmReady => llmEnabled && effectiveLlmKey.isNotEmpty;
@@ -60,6 +69,7 @@ class AppSettings {
     final model = ((await db.getSetting('llm_model')) ?? '').trim();
     if (model.isNotEmpty) s.llmModel = model;
     s.userName = ((await db.getSetting('user_name')) ?? '').trim();
+    s.serverLlm = (await db.getSetting('server_llm')) == '1' && ((await db.getSetting('sync_token')) ?? '').isNotEmpty;
     return s;
   }
 

@@ -50,6 +50,8 @@ export function merge3(base, theirs, mine) {
 
 /** 한 사람이 쓸 수 있는 양을 넘었을 때 */
 /** 시각(ms) → 'YYYY-MM' (한국 시간 기준으로 달을 나눈다) */
+/** 한국 날짜 'YYYY-MM-DD' */
+export const dayOf = (ms = Date.now()) => new Date(ms + 9 * 3600_000).toISOString().slice(0, 10);
 export const monthOf = (ms = Date.now()) => new Date(ms + 9 * 3600_000).toISOString().slice(0, 7);
 
 export class QuotaError extends Error {}
@@ -126,6 +128,12 @@ export function openDb(path, limits = {}) {
     );
     CREATE INDEX IF NOT EXISTS stt_job_owner ON stt_job(owner_id, created_at);
     -- 사람마다 달마다 쓴 변환 시간(초)
+    CREATE TABLE IF NOT EXISTS llm_usage (
+      owner_id INTEGER NOT NULL,
+      day TEXT NOT NULL,
+      n INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (owner_id, day)
+    );
     CREATE TABLE IF NOT EXISTS stt_usage (
       owner_id INTEGER NOT NULL REFERENCES user(id),
       month    TEXT NOT NULL,              -- '2026-12'
@@ -246,6 +254,19 @@ export class Store {
     return this.db.prepare('SELECT seconds FROM stt_usage WHERE owner_id = ? AND month = ?').get(ownerId, month)?.seconds ?? 0;
   }
 
+  /** 그날(한국 날짜) AI를 부른 횟수 */
+  llmUsed(ownerId, day) {
+    return this.db.prepare('SELECT n FROM llm_usage WHERE owner_id = ? AND day = ?').get(ownerId, day)?.n ?? 0;
+  }
+
+  llmAdd(ownerId, day, n = 1) {
+    this.db
+      .prepare('INSERT INTO llm_usage(owner_id, day, n) VALUES (?, ?, MAX(0, ?)) ON CONFLICT(owner_id, day) DO UPDATE SET n = MAX(0, n + ?)')
+      .run(ownerId, day, n, n);
+    // 지난 기록은 쌓아 두지 않는다(한 달 넘은 것은 지운다)
+    this.db.prepare('DELETE FROM llm_usage WHERE day < ?').run(dayOf(Date.now() - 31 * 86400_000));
+  }
+
   sttAdd(ownerId, month, seconds) {
     this.db
       .prepare('INSERT INTO stt_usage(owner_id, month, seconds) VALUES (?, ?, MAX(0, ?)) ON CONFLICT(owner_id, month) DO UPDATE SET seconds = MAX(0, seconds + ?)')
@@ -293,9 +314,10 @@ export class Store {
         SELECT u.id, u.email, u.name, u.created_at AS createdAt, u.last_seen AS lastSeen, u.blocked, u.stt_limit_min AS sttLimitMin,
           COALESCE((SELECT bytes FROM usage WHERE owner_id = u.id), 0) AS bytes,
           (SELECT COUNT(*) FROM record r WHERE r.owner_id = u.id AND r.kind = 'note' AND r.deleted = 0) AS notes,
-          COALESCE((SELECT seconds FROM stt_usage s WHERE s.owner_id = u.id AND s.month = ?), 0) AS sttSeconds
+          COALESCE((SELECT seconds FROM stt_usage s WHERE s.owner_id = u.id AND s.month = ?), 0) AS sttSeconds,
+          COALESCE((SELECT n FROM llm_usage l WHERE l.owner_id = u.id AND l.day = ?), 0) AS llmToday
         FROM user u ORDER BY u.last_seen DESC, u.id DESC LIMIT 1000`)
-      .all(month)
+      .all(month, dayOf())
       .map((u) => ({ ...u, blocked: u.blocked === 1 }));
     const jobs = this.db
       .prepare(`
@@ -589,6 +611,7 @@ export class Store {
       this.db.prepare('DELETE FROM usage WHERE owner_id = ?').run(ownerId);
       this.db.prepare('DELETE FROM stt_job WHERE owner_id = ?').run(ownerId);
       this.db.prepare('DELETE FROM stt_usage WHERE owner_id = ?').run(ownerId);
+      this.db.prepare('DELETE FROM llm_usage WHERE owner_id = ?').run(ownerId);
       // 내가 공유한 것, 내가 공유받은 것도 모두 끊는다
       const email = this.emailOf(ownerId);
       this.db.prepare('DELETE FROM member WHERE owner_id = ?').run(ownerId);

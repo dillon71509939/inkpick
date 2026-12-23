@@ -1,3 +1,16 @@
+# v1.11.0 → v1.12.0 변경 내용 (2026-12-23): 키 없이 AI, 앱 안에서 업데이트, 화면 다듬기
+
+| 항목 | 넣은 것 | 파일 |
+|---|---|---|
+| 키 없이 AI | 로그인하면 내 API 키 없이 AI 교정·문서 정리·녹음 요약을 쓴다. 서버가 가진 키로 대신 부른다(하루 횟수 제한, 정해진 세 가지 일만). 내 키를 넣으면 그 키를 쓴다. 처음 한 번 켤지 묻는다 | `server/src/llm.js`, `server/src/app.js`(`/api/llm`), `lib/services/llm_service.dart`, `lib/services/sync_service.dart`, `lib/services/app_settings.dart` |
+| 앱 안에서 업데이트 | 새 버전이 나오면 홈에 알림이 뜨고, 누르면 받아서 설치 화면을 연다. 설정 > 앱 정보 > 업데이트 확인. 우리 저장소의 릴리스 파일만 받는다 | `lib/services/update_service.dart`, `lib/util/app_update.dart`, `lib/ui/widgets/update_banner.dart`, `server/src/app.js`(`/api/app/latest`), `setup.ps1`(설치 권한) |
+| 홈 | 바로 가기 네 개(새 필기, 녹음 노트, 공지 붙여넣기, 시간표) | `lib/ui/home_page.dart` |
+| 설정 | 항목을 묶음 카드로 정리, AI 설명을 로그인 여부에 맞게, 버전과 업데이트 | `lib/ui/settings_page.dart` |
+| 전체 모양 | 창·아래 판·메뉴의 둥근 모서리, 목록 글자 크기, 칩·알림 모양, 화면 전환, 하단 탭의 고른 표시 | `lib/ui/theme.dart`, `lib/ui/home_shell.dart` |
+| 관리자 | AI 대신 부르기 상태와 사용자별 오늘 횟수 | `server/public/app.js` |
+
+---
+
 # v1.10.7 → v1.11.0 변경 내용 (2026-12-23): 녹음을 글로
 
 | 항목 | 넣은 것 | 파일 |

@@ -111,8 +111,15 @@ class _HomeShellState extends State<HomeShell> {
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(selected ? selectedIcon : icon, color: color, size: 24),
-              SizedBox(height: 3),
+              // 고른 탭은 아이콘 뒤에 옅은 알약 모양 바탕을 깐다
+              AnimatedContainer(
+                duration: Duration(milliseconds: 180),
+                curve: Curves.easeOut,
+                padding: EdgeInsets.symmetric(horizontal: 16, vertical: 3),
+                decoration: BoxDecoration(color: selected ? kSelectedBg : Colors.transparent, borderRadius: BorderRadius.circular(14)),
+                child: Icon(selected ? selectedIcon : icon, color: color, size: 24),
+              ),
+              SizedBox(height: 2),
               Text(
                 label,
                 style: TextStyle(fontSize: 11, color: color, fontWeight: selected ? FontWeight.w700 : FontWeight.w400),

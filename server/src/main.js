@@ -13,6 +13,7 @@ import { openDb } from './db.js';
 import { Auth } from './auth.js';
 import { createApp } from './app.js';
 import { createStt } from './stt.js';
+import { createLlm } from './llm.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT ?? 8080);
@@ -36,6 +37,8 @@ const sttLimits = {
   maxMinutes: number(process.env.STT_MAX_MINUTES, 180),
 };
 const adminEmails = (process.env.ADMIN_EMAILS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+const llm = createLlm({ env: process.env, log: (...a) => console.log(new Date().toISOString(), ...a) });
+console.log(llm ? `AI 대신 부르기 켜짐(${llm.model()})` : 'AI 대신 부르기 꺼짐(GEMINI_API_KEY 없음)');
 const server = createApp({
   store,
   auth,
@@ -45,6 +48,9 @@ const server = createApp({
   stt,
   sttLimits,
   adminEmails,
+  llm,
+  llmDaily: number(process.env.LLM_DAILY, 300),
+  appRelease: { repo: process.env.APP_RELEASE_REPO ?? 'dillon71509939/inkpick' },
   publicDir: path.join(here, '..', 'public'),
   log: (...a) => console.log(new Date().toISOString(), ...a),
 });

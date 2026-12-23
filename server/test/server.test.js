@@ -860,3 +860,92 @@ test('변환 결과 다듬기', () => {
   const out = normalizeSegments([{ s: 500, e: 100, t: '  둘  ' }, { s: 0, e: 400, t: '하나', sp: 1 }, { s: 1, e: 2, t: '   ' }, null]);
   assert.deepEqual(out, [{ s: 0, e: 400, t: '하나', sp: 1 }, { s: 500, e: 500, t: '둘' }]);
 });
+
+test('AI 대신 부르기: 로그인해야 하고, 정해진 일만 하고, 하루 횟수를 센다. 실패는 세지 않는다', async () => {
+  const { createLlm, PROMPTS, textOf } = await import('../src/llm.js');
+  const seen = [];
+  let mode = 'ok';
+  const llm = createLlm({
+    env: { GEMINI_API_KEY: 'k'.repeat(30) },
+    fetchImpl: async (url, init) => {
+      seen.push({ url, key: init.headers['x-goog-api-key'], body: JSON.parse(init.body) });
+      if (mode === 'down') return new Response('{"error":{"message":"SECRET detail from provider"}}', { status: 400 });
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"lines":[]}' }] } }] }), { status: 200 });
+    },
+  });
+  const s = await start(':memory:', { llm, llmDaily: 2 });
+  try {
+    assert.equal((await call(s.base, 'POST', '/api/llm', { body: { task: 'lines', text: 'x' } })).status, 401);
+    const a = await login(s.base, 'llma');
+    assert.deepEqual((await call(s.base, 'GET', '/api/llm', { token: a })).json, { enabled: true, usedToday: 0, dailyLimit: 2 });
+    assert.equal((await call(s.base, 'POST', '/api/llm', { token: a, body: { task: 'anything', text: 'x' } })).status, 400);
+    assert.equal((await call(s.base, 'POST', '/api/llm', { token: a, body: { task: 'lines', text: '' } })).status, 400);
+    const ok = await call(s.base, 'POST', '/api/llm', { token: a, body: { task: 'lines', text: '내일 자바 과제' } });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json.text, '{"lines":[]}');
+    // 지시문은 서버 것, 키는 주소가 아니라 머리말에
+    assert.equal(seen[0].body.systemInstruction.parts[0].text, PROMPTS.lines);
+    assert.equal(seen[0].key.length, 30);
+    assert.ok(!seen[0].url.includes('kkkk'));
+    // 실패: 바깥 서비스의 글은 내보내지 않고, 횟수도 세지 않는다
+    mode = 'down';
+    const bad = await call(s.base, 'POST', '/api/llm', { token: a, body: { task: 'doc', text: '글' } });
+    assert.equal(bad.status, 502);
+    assert.ok(!JSON.stringify(bad.json).includes('SECRET'));
+    assert.equal((await call(s.base, 'GET', '/api/llm', { token: a })).json.usedToday, 1);
+    mode = 'ok';
+    assert.equal((await call(s.base, 'POST', '/api/llm', { token: a, body: { task: 'speech', text: '녹음 글' } })).status, 200);
+    assert.equal((await call(s.base, 'POST', '/api/llm', { token: a, body: { task: 'doc', text: '글' } })).status, 429); // 하루 2번
+    assert.equal(textOf({ candidates: [] }), null);
+  } finally {
+    await s.stop();
+  }
+  // 키가 없는 서버
+  assert.equal(createLlm({ env: {} }), null);
+  const off = await start(':memory:');
+  try {
+    const b = await login(off.base, 'llmb');
+    assert.equal((await call(off.base, 'GET', '/api/llm', { token: b })).json.enabled, false);
+    assert.equal((await call(off.base, 'POST', '/api/llm', { token: b, body: { task: 'lines', text: 'x' } })).status, 503);
+  } finally {
+    await off.stop();
+  }
+});
+
+test('AI 지시문이 앱의 것과 같다', async () => {
+  const { readFileSync, existsSync } = await import('node:fs');
+  const dart = new URL('../../lib/services/llm_service.dart', import.meta.url);
+  if (!existsSync(dart)) return; // 서버만 따로 받은 경우
+  const { PROMPTS } = await import('../src/llm.js');
+  const src = readFileSync(dart, 'utf8');
+  for (const [name, key] of [['lineSystem', 'lines'], ['docSystem', 'doc'], ['speechSystem', 'speech']]) {
+    const m = new RegExp(`static const String ${name} = \'\'\'\\n([\\s\\S]*?)\'\'\';`).exec(src);
+    assert.ok(m, name);
+    assert.equal(PROMPTS[key], m[1].replaceAll('\\\\', '\\'), `${name}: server/src/prompts.json을 다시 만들어야 합니다`);
+  }
+});
+
+test('앱 새 버전 알림: 깃허브의 최신 릴리스를 읽어 두고, 이 저장소의 파일 주소만 알려 준다', async () => {
+  let calls = 0;
+  let asset = 'https://github.com/team/app/releases/download/v1.12.0/app-v1.12.0-nokey.apk';
+  const fetchImpl = async () => {
+    calls++;
+    return new Response(JSON.stringify({ tag_name: 'v1.12.0', body: '바뀐 것', assets: [{ name: 'app.apk', size: 123, browser_download_url: asset }] }), { status: 200 });
+  };
+  const s = await start(':memory:', { appRelease: { repo: 'team/app' }, fetchImpl });
+  try {
+    const r = await call(s.base, 'GET', '/api/app/latest');
+    assert.deepEqual(r.json, { version: '1.12.0', url: asset, size: 123, notes: '바뀐 것' });
+    await call(s.base, 'GET', '/api/app/latest');
+    assert.equal(calls, 1); // 10분 동안은 다시 묻지 않는다
+  } finally {
+    await s.stop();
+  }
+  asset = 'https://evil.example/app.apk';
+  const t = await start(':memory:', { appRelease: { repo: 'team/app' }, fetchImpl });
+  try {
+    assert.equal((await call(t.base, 'GET', '/api/app/latest')).json.url, ''); // 다른 곳의 주소는 알려 주지 않는다
+  } finally {
+    await t.stop();
+  }
+});

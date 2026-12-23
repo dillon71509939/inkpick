@@ -247,14 +247,59 @@ ThemeData buildAppTheme([Brightness brightness = Brightness.light]) {
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
     ),
-    dialogTheme: DialogThemeData(backgroundColor: card, surfaceTintColor: Colors.transparent),
-    bottomSheetTheme: BottomSheetThemeData(backgroundColor: card, surfaceTintColor: Colors.transparent),
-    popupMenuTheme: PopupMenuThemeData(color: card, surfaceTintColor: Colors.transparent),
-    snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
+    // 창과 아래에서 올라오는 판: 모서리를 넉넉히 둥글게
+    dialogTheme: DialogThemeData(
+      backgroundColor: card,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+      titleTextStyle: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, color: text),
+    ),
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor: card,
+      surfaceTintColor: Colors.transparent,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      dragHandleColor: rule,
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: card,
+      surfaceTintColor: Colors.transparent,
+      elevation: 6,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    ),
     dividerTheme: DividerThemeData(color: rule, thickness: 1),
+    // 목록의 한 줄: 글자 크기와 간격을 한곳에서 맞춘다
+    listTileTheme: ListTileThemeData(
+      iconColor: Color(dark ? 0xFF98A2B0 : 0xFF6B7280),
+      titleTextStyle: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600, color: text),
+      subtitleTextStyle: TextStyle(fontSize: 13, color: Color(dark ? 0xFF98A2B0 : 0xFF6B7280), height: 1.4),
+    ),
+    chipTheme: ChipThemeData(
+      backgroundColor: Color(dark ? 0xFF191D23 : 0xFFF1F3F6),
+      side: BorderSide.none,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      labelStyle: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: text),
+    ),
+    switchTheme: SwitchThemeData(
+      trackOutlineColor: WidgetStateProperty.all(Colors.transparent),
+    ),
+    progressIndicatorTheme: ProgressIndicatorThemeData(color: scheme.primary, linearTrackColor: rule),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10))),
+    ),
+    // 화면이 바뀔 때: 살짝 밀리며 나타난다(가장자리를 쓸어 뒤로 가는 동작은 넣지 않는다. 필기와 겹친다)
+    pageTransitionsTheme: const PageTransitionsTheme(
+      builders: <TargetPlatform, PageTransitionsBuilder>{
+        TargetPlatform.android: FadeForwardsPageTransitionsBuilder(),
+      },
+    ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        textStyle: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700),
       ),
     ),
   );

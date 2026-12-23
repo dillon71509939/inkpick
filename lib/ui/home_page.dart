@@ -9,11 +9,13 @@ import '../services/sync_service.dart';
 import '../util/dates.dart';
 import '../util/folder_rules.dart';
 import 'note_editor_page.dart';
+import 'text_input_page.dart';
 import 'theme.dart';
 import 'timetable_page.dart';
 import 'widgets/ink_canvas.dart';
 import 'widgets/logo.dart';
 import 'widgets/note_menu.dart';
+import 'widgets/update_banner.dart';
 
 class HomePage extends StatefulWidget {
   final VoidCallback onOpenPlanner; // "플래너 열기"
@@ -58,11 +60,13 @@ class _HomePageState extends State<HomePage> {
     _load();
     // 웹이나 다른 기기에서 고친 것이 들어오면 목록을 다시 읽는다
     SyncService.instance.revision.addListener(_onSynced);
+    SyncService.instance.serverLlm.addListener(_maybeOfferAi);
   }
 
   @override
   void dispose() {
     SyncService.instance.revision.removeListener(_onSynced);
+    SyncService.instance.serverLlm.removeListener(_maybeOfferAi);
     super.dispose();
   }
 
@@ -112,6 +116,7 @@ class _HomePageState extends State<HomePage> {
         _streak = streak;
         _loading = false;
       });
+      _maybeOfferAi();
     } catch (e) {
       if (!mounted) return;
       setState(() => _loading = false);
@@ -191,6 +196,9 @@ class _HomePageState extends State<HomePage> {
                   padding: EdgeInsets.only(top: 4),
                   child: Text(_statsLine, style: TextStyle(fontSize: 13, color: kMuted)),
                 ),
+              SizedBox(height: 16),
+              UpdateBanner(),
+              _buildQuickActions(),
               SizedBox(height: 18),
               _buildToday(now),
               _buildUpcoming(now),
@@ -209,6 +217,82 @@ class _HomePageState extends State<HomePage> {
       ),
     );
   }
+
+  // ------------------------------------------------------------ 바로 가기
+  Future<void> _push(Widget page) async {
+    await Navigator.of(context).push(MaterialPageRoute<Object?>(builder: (_) => page));
+    if (mounted) _load();
+  }
+
+  /// 자주 하는 일 네 가지를 한 번에 누를 수 있게 둔다.
+  Widget _buildQuickActions() {
+    Widget action(IconData icon, String label, Color tint, VoidCallback onTap) {
+      return Expanded(
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(16),
+          child: Padding(
+            padding: EdgeInsets.symmetric(vertical: 6),
+            child: Column(
+              children: [
+                Container(
+                  width: 52,
+                  height: 52,
+                  decoration: BoxDecoration(color: tint.withValues(alpha: AppColors.dark ? 0.22 : 0.12), borderRadius: BorderRadius.circular(16)),
+                  child: Icon(icon, color: tint, size: 26),
+                ),
+                SizedBox(height: 6),
+                Text(label, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: kTextSoft)),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Row(
+      children: [
+        action(Icons.edit_outlined, '새 필기', kPrimaryFg, () => _push(NoteEditorPage(note: Note()))),
+        action(Icons.mic_none, '녹음 노트', kRed, () => _push(NoteEditorPage(note: Note(), openRecorder: true))),
+        action(Icons.content_paste_outlined, '공지 붙여넣기', kOrange, () => _push(TextInputPage())),
+        action(Icons.schedule, '시간표', kGreen, _openTimetable),
+      ],
+    );
+  }
+
+  /// 로그인해서 키 없이 AI를 쓸 수 있게 됐는데 아직 켤지 정한 적이 없으면 한 번 묻는다.
+  Future<void> _maybeOfferAi() async {
+    if (_offeredAi) return;
+    _offeredAi = true;
+    try {
+      if (!SyncService.instance.signedIn || !SyncService.instance.serverLlm.value) return;
+      if (await _db.getSetting('llm_enabled') != null) return; // 이미 켜거나 끈 적이 있다
+      if (!mounted) return;
+      final on = await showDialog<bool>(
+        context: context,
+        builder: (BuildContext ctx) => AlertDialog(
+          title: Text('AI 교정을 켤까요?'),
+          content: Text(
+            '로그인한 계정으로 바로 쓸 수 있습니다. 키를 넣을 필요가 없습니다.\n\n'
+            '켜면 인식한 글과 과목 목록이 잉크픽 서버를 거쳐 Google의 AI로 전송되어, 틀린 글자를 바로잡고 일정을 더 잘 찾습니다. 필기 획과 그림은 보내지 않습니다. 설정에서 언제든 끌 수 있습니다.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text('쓰지 않기')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text('켜기')),
+          ],
+        ),
+      );
+      if (on == null) {
+        _offeredAi = false; // 바깥을 눌러 닫았으면 다음에 다시 묻는다
+        return;
+      }
+      await _db.setSetting('llm_enabled', on ? '1' : '0');
+    } catch (_) {
+      // 묻지 못해도 앱은 그대로 쓴다
+    }
+  }
+
+  bool _offeredAi = false;
 
   Widget _sectionHeader(String title, VoidCallback? onAll) {
     return Row(

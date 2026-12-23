@@ -18,7 +18,8 @@ import { readFile, stat } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
-import { KINDS, QuotaError, UserLimitError, NOTE_PARTS, OPTIONAL_KINDS, monthOf } from './db.js';
+import { KINDS, QuotaError, UserLimitError, NOTE_PARTS, OPTIONAL_KINDS, monthOf, dayOf } from './db.js';
+import { LLM_TASKS, LlmError } from './llm.js';
 import { normalizeSegments } from './stt.js';
 
 const MAX_BODY = 8 * 1024 * 1024; // 요청 하나의 최대 크기
@@ -31,7 +32,7 @@ const MAX_SOCKET_MESSAGES_PER_SECOND = 40; // 연결 하나가 1초에 보낼 �
 //   user:  로그인한 사람의 보통 요청(저장·받기). 같이 쓰며 빠르게 치는 경우까지 넉넉히 잡았다
 //   share: 공유 설정을 바꾸는 요청(초대, 링크, 들어가기, 계정 삭제)
 //   stt:   녹음 변환 요청(올리기). 한 번이 크고 돈이 드는 요청이라 따로 센다
-const RATE = { ip: 30, all: 6000, user: 1200, share: 60, stt: 6 };
+const RATE = { ip: 30, all: 6000, user: 1200, share: 60, stt: 6, llm: 40 };
 
 /** 모든 응답에 붙이는 보안 머리말 */
 const SECURITY_HEADERS = {
@@ -139,6 +140,10 @@ export function createApp({
   stt = null, // 녹음을 글로 바꾸는 서비스(없으면 기능이 꺼진다)
   sttLimits = {}, // { monthlyMinutes: 한 사람의 한 달 한도, maxMb: 파일 하나의 크기, maxMinutes: 녹음 하나의 길이 }
   adminEmails = [], // 관리자 화면을 볼 수 있는 계정
+  llm = null, // 사용자를 대신해 AI를 부르는 호출기(없으면 기능 꺼짐). src/llm.js
+  llmDaily = 300, // 한 사람이 하루에 부를 수 있는 횟수
+  appRelease = {}, // { repo: 'owner/name' } 앱의 새 버전을 알려 줄 때 볼 깃허브 저장소
+  fetchImpl = fetch,
 }) {
   const sttMonthly = (sttLimits.monthlyMinutes ?? 180) * 60;
   const sttMaxBytes = (sttLimits.maxMb ?? 60) * 1024 * 1024;
@@ -318,6 +323,42 @@ export function createApp({
     maxBytes: sttMaxBytes,
     maxSeconds: sttMaxSeconds,
   });
+  const llmInfo = (user) => ({ enabled: !!llm, usedToday: store.llmUsed(user.id, dayOf()), dailyLimit: llmDaily });
+
+  // 앱의 최신 버전. 깃허브에 너무 자주 묻지 않게 10분 동안 기억해 둔다(못 읽으면 지난 답을 준다)
+  const releaseRepo = /^[\w.-]+\/[\w.-]+$/.test(appRelease.repo ?? '') ? appRelease.repo : '';
+  let appLatest = { version: '', url: '', size: 0, notes: '' };
+  let appLatestAt = 0;
+  let appLatestBusy = null;
+  async function latestApp() {
+    if (!releaseRepo) return appLatest;
+    if (Date.now() - appLatestAt < 600_000) return appLatest;
+    appLatestBusy ??= (async () => {
+      try {
+        const r = await fetchImpl(`https://api.github.com/repos/${releaseRepo}/releases/latest`, {
+          headers: { accept: 'application/vnd.github+json', 'user-agent': 'inkpick-server' },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (r.ok) {
+          const j = await r.json();
+          const apk = (j.assets ?? []).find((a) => /\.apk$/i.test(a?.name ?? ''));
+          const version = String(j.tag_name ?? '').replace(/^v/, '');
+          // 받는 주소는 이 저장소의 릴리스 파일일 때만 알려 준다
+          const okUrl = apk && String(apk.browser_download_url).startsWith(`https://github.com/${releaseRepo}/releases/download/`);
+          if (/^\d+\.\d+\.\d+$/.test(version) && okUrl) {
+            appLatest = { version, url: apk.browser_download_url, size: Number(apk.size) || 0, notes: String(j.body ?? '').slice(0, 600) };
+          }
+        }
+      } catch {
+        // 깃허브에 못 닿으면 지난 답을 그대로 쓴다
+      }
+      appLatestAt = Date.now();
+      appLatestBusy = null;
+    })();
+    await appLatestBusy;
+    return appLatest;
+  }
+
   const AUDIO_TYPES = { 'audio/mp4': 'm4a', 'audio/m4a': 'm4a', 'audio/x-m4a': 'm4a', 'audio/aac': 'aac', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/flac': 'flac', 'audio/ogg': 'ogg', 'audio/webm': 'webm', 'video/mp4': 'mp4' };
   let sttUploading = 0; // 지금 받고 있는 녹음 파일 수
   const sttRunning = new Set(); // 지금 결과를 기다리고 있는 작업 번호
@@ -386,6 +427,9 @@ export function createApp({
     // version: 지금 돌고 있는 서버가 어느 커밋으로 만든 것인지. 새 버전이 실제로 올라갔는지 볼 때 쓴다
     if (route === 'GET /api/health') return send(res, 200, { ok: true, version });
 
+    // 앱이 "새 버전이 나왔나"를 묻는다. 깃허브의 최신 릴리스를 10분에 한 번만 읽어 두고 알려 준다
+    if (route === 'GET /api/app/latest') return send(res, 200, await latestApp());
+
     // 웹페이지가 구글 로그인 버튼을 그리는 데 필요한 값(비밀이 아니다)
     if (route === 'GET /api/config') return send(res, 200, { googleClientId: googleClientIds[0] ?? '', devLogin });
 
@@ -418,6 +462,7 @@ export function createApp({
         latest: store.latest(user.id),
         usage: { used: store.usage(user.id), quota: store.quotaBytes },
         stt: sttInfo(user),
+        llm: llmInfo(user),
         ...(isAdmin(user) ? { admin: true } : {}),
       });
     }
@@ -496,6 +541,32 @@ export function createApp({
         for (const id of audience) notify(id, top, device);
       }
       return send(res, 200, { applied: applied.map(({ fresh, ...a }) => a), latest: store.latest(user.id), refused });
+    }
+
+    // ---------------------------------------------------------------- AI 대신 불러 주기
+    // 로그인한 사람은 자기 키 없이도 AI 교정·정리·요약을 쓸 수 있다. 키는 서버에만 있다.
+    if (route === 'GET /api/llm') {
+      const user = await requireUser(req);
+      return send(res, 200, llmInfo(user));
+    }
+    if (route === 'POST /api/llm') {
+      const user = await requireUser(req);
+      if (!llm) throw new HttpError(503, '이 서버에는 AI가 켜져 있지 않습니다.');
+      limit(`llm:${user.id}`, RATE.llm);
+      const { task, text } = await readJson(req);
+      if (!LLM_TASKS.includes(task)) throw new HttpError(400, 'task가 잘못됐습니다.');
+      if (typeof text !== 'string' || !text.trim() || text.length > 80_000) throw new HttpError(400, 'text가 잘못됐습니다.');
+      const day = dayOf();
+      if (store.llmUsed(user.id, day) >= llmDaily) throw new HttpError(429, `오늘 쓸 수 있는 AI 횟수(${llmDaily}번)를 다 썼습니다. 내일 다시 쓰거나 설정에 내 키를 넣어 주세요.`);
+      store.llmAdd(user.id, day, 1);
+      try {
+        // 보낸 글과 받은 글은 서버에 남기지 않는다(기록에도 적지 않는다)
+        return send(res, 200, { text: await llm.generate(task, text) });
+      } catch (e) {
+        store.llmAdd(user.id, day, -1); // 실패한 것은 세지 않는다
+        if (e instanceof LlmError) throw new HttpError(e.status, e.message);
+        throw e;
+      }
     }
 
     // ---------------------------------------------------------------- 녹음을 글로
@@ -593,6 +664,7 @@ export function createApp({
             month: monthOf(),
             quotaBytes: store.quotaBytes,
             maxUsers: store.maxUsers,
+            llm: { enabled: !!llm, model: llm?.model() ?? '', daily: llmDaily },
             stt: { enabled: !!stt, provider: stt?.name ?? '', monthlySeconds: sttMonthly, maxBytes: sttMaxBytes, maxSeconds: sttMaxSeconds },
             online: [...sockets.entries()].filter(([, set]) => set.size > 0).length,
             googleLogin: googleClientIds.length > 0,

@@ -66,6 +66,13 @@ class LlmService {
   static final Uri defaultClaudeEndpoint = Uri.https('api.anthropic.com', '/v1/messages');
 
   /// 키의 모양으로 어느 회사의 키인지 안다. Anthropic 키는 "sk-ant-"로 시작한다.
+  /// 키 대신 쓰는 표시: "내 키 없이, 로그인한 계정으로 서버가 대신 불러 준다".
+  static const String serverKey = 'server';
+
+  /// 서버에게 대신 불러 달라고 하는 함수(동기화가 시작할 때 넣어 준다). 일의 종류(lines/doc/speech)와 글을 받아 답을 돌려준다.
+  /// 실패하면 이유를 담은 [LlmServerException]을 던진다.
+  static Future<String> Function(String task, String text)? serverCall;
+
   static bool isClaudeKey(String key) => key.trim().startsWith('sk-ant-');
 
   /// 키에 맞는 서비스 이름(설정 화면에 보여 준다)
@@ -537,6 +544,26 @@ class LlmService {
       lastError = 'API 키가 없습니다';
       return null;
     }
+    if (key == serverKey) {
+      // 내 키 없이: 서버가 같은 지시문으로 대신 부른다(지시문은 서버가 가진 것을 쓴다)
+      final call = serverCall;
+      final task = identical(system, lineSystem) ? 'lines' : (identical(system, docSystem) ? 'doc' : (identical(system, speechSystem) ? 'speech' : null));
+      if (call == null || task == null) {
+        lastError = '로그인이 필요합니다';
+        return null;
+      }
+      try {
+        final text = await call(task, user).timeout(timeout + const Duration(seconds: 20));
+        lastError = null;
+        return text;
+      } on LlmServerException catch (e) {
+        lastError = e.message;
+        return null;
+      } catch (_) {
+        lastError = '서버에 닿지 못했습니다';
+        return null;
+      }
+    }
     if (!looksLikeKey(key)) {
       // 키 칸에 다른 글이 들어간 경우. 그대로 보내면 요청 자체가 만들어지지 않는다.
       lastError = keyFormatError;
@@ -747,4 +774,12 @@ class LlmService {
         return '서버 오류 ($status) $detail'.trim();
     }
   }
+}
+
+/// 서버가 대신 부르다가 실패했을 때(이유는 사용자에게 보여 줄 수 있는 말).
+class LlmServerException implements Exception {
+  final String message;
+  const LlmServerException(this.message);
+  @override
+  String toString() => message;
 }

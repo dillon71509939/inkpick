@@ -10,10 +10,13 @@ import '../services/calendar_service.dart';
 import '../services/llm_service.dart';
 import '../services/schedule_service.dart';
 import '../services/sync_service.dart';
+import '../services/update_service.dart';
 import '../util/dates.dart';
 import 'intro_page.dart';
 import 'theme.dart';
 import 'timetable_page.dart';
+import '../version.dart';
+import 'widgets/update_banner.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
@@ -39,7 +42,20 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
+    SyncService.instance.serverLlm.addListener(_onServerLlm);
     _load();
+  }
+
+  @override
+  void dispose() {
+    SyncService.instance.serverLlm.removeListener(_onServerLlm);
+    super.dispose();
+  }
+
+  /// 로그인하거나 로그아웃하면 "키 없이 AI 쓰기"가 되는지가 바뀐다.
+  void _onServerLlm() {
+    if (!mounted) return;
+    setState(() => _settings.serverLlm = SyncService.instance.serverLlm.value && SyncService.instance.signedIn);
   }
 
   Future<void> _load() async {
@@ -575,7 +591,7 @@ class _SettingsPageState extends State<SettingsPage> {
       appBar: AppBar(title: Text('설정')),
       body: ListView(
         padding: EdgeInsets.only(bottom: 32),
-        children: [
+        children: _grouped(<Widget>[
           _sectionTitle('내 정보'),
           ListTile(
             leading: Icon(Icons.person_outline),
@@ -682,21 +698,27 @@ class _SettingsPageState extends State<SettingsPage> {
             },
           ),
           Divider(height: 32),
-          _sectionTitle('AI (LLM)'),
+          _sectionTitle('AI'),
           SwitchListTile(
             title: Text('AI 교정·일정 찾기·문서 정리'),
-            subtitle: Text('인식한 텍스트와 과목 목록이 AI 서비스(넣은 키에 따라 Google 또는 Anthropic)로 전송됩니다. 필기 획과 이미지는 보내지 않습니다. 인터넷이 없으면 인식 결과만 씁니다.'),
+            subtitle: Text(
+              _settings.usesServerLlm
+                  ? '로그인한 계정으로 바로 씁니다(키 필요 없음). 인식한 글과 과목 목록이 잉크픽 서버를 거쳐 Google의 AI로 전송됩니다. 필기 획과 이미지는 보내지 않습니다.'
+                  : '인식한 글과 과목 목록이 AI 서비스(넣은 키에 따라 Google 또는 Anthropic)로 전송됩니다. 필기 획과 이미지는 보내지 않습니다. 인터넷이 없으면 인식 결과만 씁니다.',
+            ),
             isThreeLine: true,
             value: _settings.llmEnabled,
             onChanged: _toggleLlm,
           ),
           ListTile(
             leading: Icon(Icons.key_outlined),
-            title: Text('AI API 키'),
+            title: Text('내 API 키 (선택)'),
             subtitle: Text(
               _settings.llmApiKey.trim().isNotEmpty
                   ? '직접 넣은 ${LlmService.providerName(_settings.llmApiKey)} 키 사용 중'
-                  : (_settings.hasBuiltInKey ? '앱에 포함된 키 사용 중' : '입력 필요 · Gemini 또는 Claude'),
+                  : (_settings.hasBuiltInKey
+                      ? '앱에 포함된 키 사용 중'
+                      : (_settings.usesServerLlm ? '넣지 않아도 됩니다 · 로그인한 계정으로 사용 중(하루 횟수 제한)' : '로그인하면 키 없이 쓸 수 있습니다 · 또는 Gemini·Claude 키 입력')),
             ),
             trailing: Icon(Icons.edit_outlined, size: 18),
             onTap: _editApiKey,
@@ -817,16 +839,84 @@ class _SettingsPageState extends State<SettingsPage> {
             trailing: Icon(Icons.chevron_right),
             onTap: _showTutorial,
           ),
+          ValueListenableBuilder<UpdateInfo?>(
+            valueListenable: UpdateService.instance.available,
+            builder: (BuildContext ctx, UpdateInfo? info, Widget? _) => ListTile(
+              leading: Icon(Icons.system_update_alt, color: info == null ? null : kPrimaryFg),
+              title: Text(info == null ? '업데이트 확인' : '새 버전 ${info.version} 받기'),
+              subtitle: Text('지금 버전 $kAppVersion · 새 버전이 나오면 홈에서도 알려 줍니다'),
+              trailing: _checkingUpdate
+                  ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                  : Icon(Icons.chevron_right),
+              onTap: _checkingUpdate ? null : _checkUpdate,
+            ),
+          ),
           ListTile(
             leading: Icon(Icons.info_outline),
-            title: Text('잉크픽 1.11.0'),
-            subtitle: Text('필기 인식: Google ML Kit(기기 안에서 처리)\nAI 교정·일정 찾기·문서 정리: Google Gemini API\n노트와 일정은 이 기기에만 저장됩니다'),
+            title: Text('잉크픽 $kAppVersion'),
+            subtitle: Text('필기 인식: Google ML Kit(기기 안에서 처리)\nAI: Google Gemini API · 녹음을 글로: 음성 인식 서비스\n로그인하면 노트가 서버에 올라가 웹과 다른 기기에서도 보입니다'),
             isThreeLine: true,
           ),
-        ],
+        ]),
       ),
     );
   }
+
+  /// 제목과 그 아래 항목들을 묶어 카드 하나로 만든다(항목 사이에는 가는 줄).
+  List<Widget> _grouped(List<Widget> flat) {
+    final out = <Widget>[];
+    Widget? title;
+    var items = <Widget>[];
+    void flush() {
+      if (title != null) out.add(title!);
+      if (items.isNotEmpty) {
+        out.add(
+          Card(
+            margin: EdgeInsets.symmetric(horizontal: 16),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                for (var i = 0; i < items.length; i++) ...[
+                  if (i > 0) Divider(height: 1, indent: 56),
+                  items[i],
+                ],
+              ],
+            ),
+          ),
+        );
+      }
+      title = null;
+      items = <Widget>[];
+    }
+
+    for (final w in flat) {
+      if (w is _SectionTitle) {
+        flush();
+        title = w;
+      } else if (w is Divider) {
+        continue; // 묶음 사이의 줄은 카드가 대신한다
+      } else {
+        items.add(w);
+      }
+    }
+    flush();
+    return out;
+  }
+
+  Future<void> _checkUpdate() async {
+    setState(() => _checkingUpdate = true);
+    final ok = await UpdateService.instance.check(force: true);
+    if (!mounted) return;
+    setState(() => _checkingUpdate = false);
+    if (!ok) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('새 버전을 확인하지 못했습니다. 인터넷을 확인해 주세요.')));
+      return;
+    }
+    await showUpdateSheet(context);
+    if (mounted) setState(() {});
+  }
+
+  bool _checkingUpdate = false;
 
   double _nearestRowHeight(double v) {
     const options = <double>[52, 64, 84];
@@ -837,10 +927,19 @@ class _SettingsPageState extends State<SettingsPage> {
     return best;
   }
 
-  Widget _sectionTitle(String text) {
+  Widget _sectionTitle(String text) => _SectionTitle(text);
+}
+
+/// 설정의 묶음 제목. [_SettingsPageState._grouped]가 이것을 만나면 새 묶음을 시작한다.
+class _SectionTitle extends StatelessWidget {
+  final String text;
+  const _SectionTitle(this.text);
+
+  @override
+  Widget build(BuildContext context) {
     return Padding(
-      padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
-      child: Text(text, style: TextStyle(fontWeight: FontWeight.w800, color: kPrimaryFg)),
+      padding: EdgeInsets.fromLTRB(28, 22, 16, 8),
+      child: Text(text, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: kMuted)),
     );
   }
 }

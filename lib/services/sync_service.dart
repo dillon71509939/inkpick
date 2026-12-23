@@ -19,6 +19,7 @@ import 'package:google_sign_in/google_sign_in.dart';
 import '../db/app_database.dart';
 import '../models/models.dart';
 import '../models/rec.dart';
+import 'llm_service.dart';
 import '../sync/sync_config.dart';
 import '../sync/sync_records.dart';
 
@@ -219,6 +220,8 @@ class SyncService {
     _device = device;
     _db.onLocalChange = poke;
     _loadShares(await _db.getSetting('sync_shares'));
+    LlmService.serverCall = _llmCall;
+    serverLlm.value = _token.isNotEmpty && (await _db.getSetting('server_llm')) == '1';
     if (_token.isNotEmpty) {
       status.value = SyncStatus(signedIn: true, email: (await _db.getSetting('sync_email')) ?? '');
       poke(Duration.zero);
@@ -281,11 +284,41 @@ class SyncService {
     peers.value = const <Peer>[];
     invites.value = const <Invite>[];
     await _db.setSetting('sync_token', '');
+    serverLlm.value = false;
     status.value = const SyncStatus();
     try {
       if (_googleReady) await GoogleSignIn.instance.signOut();
     } catch (_) {
       // 구글 쪽 로그아웃이 실패해도 이 앱에서는 이미 로그아웃됐다
+    }
+  }
+
+  // ------------------------------------------------------------ AI 대신 불러 주기
+  /// 로그인한 계정으로 서버의 AI를 쓸 수 있는가(서버에 키가 있고 로그인돼 있음).
+  final ValueNotifier<bool> serverLlm = ValueNotifier<bool>(false);
+
+  /// 서버에 AI가 켜져 있는지 물어 기억해 둔다(로그인하거나 다시 연결될 때마다).
+  Future<void> refreshServerLlm() async {
+    if (!signedIn) return;
+    try {
+      final info = await _request('GET', '/api/llm');
+      final on = info['enabled'] == true;
+      await _db.setSetting('server_llm', on ? '1' : '0');
+      serverLlm.value = on;
+    } catch (_) {
+      // 못 물어봤으면 지난 값을 그대로 쓴다
+    }
+  }
+
+  Future<String> _llmCall(String task, String text) async {
+    if (!signedIn) throw const LlmServerException('로그인이 필요합니다');
+    try {
+      final res = await _request('POST', '/api/llm', body: <String, dynamic>{'task': task, 'text': text}, timeout: const Duration(seconds: 70));
+      final out = res['text'];
+      if (out is! String || out.isEmpty) throw const LlmServerException('응답에 내용이 없습니다');
+      return out;
+    } on SyncHttpException catch (e) {
+      throw LlmServerException(e.message);
     }
   }
 
@@ -846,14 +879,15 @@ class SyncService {
   }
 
   // ------------------------------------------------------------ 서버와 말하기
-  Future<Map<String, dynamic>> _request(String method, String path, {Map<String, dynamic>? body, bool auth = true}) async {
+  Future<Map<String, dynamic>> _request(String method, String path,
+      {Map<String, dynamic>? body, bool auth = true, Duration timeout = const Duration(seconds: 40)}) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
       final req = await client.openUrl(method, Uri.parse('$kSyncServer$path'));
       req.headers.contentType = ContentType.json;
       if (auth) req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_token');
       if (body != null) req.add(utf8.encode(jsonEncode(body)));
-      final res = await req.close().timeout(const Duration(seconds: 40));
+      final res = await req.close().timeout(timeout);
       final text = await res.transform(utf8.decoder).join();
       Map<String, dynamic> json;
       try {
@@ -882,6 +916,7 @@ class SyncService {
         _token = fresh;
         await _db.setSetting('sync_token', fresh);
       }
+      unawaited(refreshServerLlm());
       final url = '${kSyncServer.replaceFirst('http', 'ws')}/ws?ticket=${res['ticket']}';
       final socket = await WebSocket.connect(url).timeout(const Duration(seconds: 15));
       socket.pingInterval = const Duration(seconds: 25);

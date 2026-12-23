@@ -2422,6 +2422,7 @@ function renderAdmin() {
     stat(`${Math.round(totals.sttSeconds / 60)}분`, '이번 달 변환'),
     stat(String(server.online), '지금 접속'),
     stat(server.stt.enabled ? '켜짐' : '꺼짐', '음성 인식'),
+    stat(server.llm?.enabled ? '켜짐' : '꺼짐', `AI 대신 부르기 · 하루 ${server.llm?.daily ?? 0}번`),
     stat(String(server.version).slice(0, 7), `서버 · ${ago(server.startedAt)} 시작`),
   );
   const q = $('admin-search').value.trim().toLowerCase();
@@ -2456,6 +2457,7 @@ function renderAdmin() {
           el('td', { className: 'num', textContent: String(u.notes) }),
           el('td', { className: 'num', textContent: mb(u.bytes) }),
           el('td', { className: 'num', textContent: `${Math.round(u.sttSeconds / 60)} / ${limit}분` }),
+          el('td', { className: 'num', textContent: `${u.llmToday ?? 0}번` }),
           el('td', { textContent: ago(u.lastSeen || u.createdAt) }),
           act,
         );

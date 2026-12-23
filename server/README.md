@@ -63,11 +63,22 @@
 | `CLOVA_SPEECH_INVOKE_URL`, `CLOVA_SPEECH_SECRET` | CLOVA Speech를 쓸 때. **깃·채팅에 올리지 않는다** |
 | `STT_MONTHLY_MINUTES` | 한 사람이 한 달에 바꿀 수 있는 분. 기본 180. 사람마다 다르게 주려면 관리자 화면에서 바꾼다 |
 | `STT_MAX_MB`, `STT_MAX_MINUTES` | 녹음 하나의 최대 크기(기본 60MB)와 길이(기본 180분) |
+| `GEMINI_API_KEY` | 로그인한 사람을 대신해 AI를 부를 때 쓰는 키. 넣으면 앱에서 키 없이 AI를 쓸 수 있다. **깃·채팅에 올리지 않는다** |
+| `GEMINI_MODEL`, `LLM_DAILY` | 쓸 모델(기본 `gemini-2.5-flash-lite`)과 한 사람의 하루 횟수(기본 300) |
+| `APP_RELEASE_REPO` | 앱의 새 버전을 알려 줄 때 볼 깃허브 저장소(기본 `dillon71509939/inkpick`). 저장소가 비공개면 앱의 업데이트 확인이 되지 않는다 |
 | `ADMIN_EMAILS` | 관리자 구글 이메일. 쉼표로 여러 명. 웹 설정에 "사용자와 사용량"이 보인다 |
 
 ### 녹음을 글로 바꾸기
 
 앱이나 웹이 녹음 파일을 `POST /api/stt`로 올리면 서버는 저장하지 않고 변환 서비스로 넘긴 뒤 작업 번호를 돌려준다. 결과는 `GET /api/stt/번호`로 받아 가고, 하루 뒤 서버에서 지운다. 받아 간 글은 `rec` 레코드로 노트와 함께 동기화된다. 실패하면 쓴 시간을 돌려준다.
+
+### AI 대신 부르기
+
+`POST /api/llm {task, text}`. `task`는 `lines`(줄 교정·일정), `doc`(문서 정리), `speech`(녹음 요약) 셋뿐이고, 지시문은 서버가 가진 것(`src/prompts.json`, 앱의 것과 같은지 테스트가 본다)만 쓴다. 보낸 글과 받은 글은 저장하지 않는다. 실패한 호출은 횟수에서 뺀다.
+
+### 앱 새 버전 알림
+
+`GET /api/app/latest` → `{version, url, size, notes}`. 깃허브의 최신 릴리스를 10분에 한 번 읽어 둔다. 받는 주소는 그 저장소의 릴리스 파일일 때만 알려 준다.
 
 ### 관리자
 

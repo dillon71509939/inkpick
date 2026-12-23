@@ -43,8 +43,9 @@ import 'widgets/suggestion_chip.dart';
 class NoteEditorPage extends StatefulWidget {
   final Note note;
   final bool startInTextView;
+  final bool openRecorder; // 열자마자 녹음 화면을 띄운다(홈의 "녹음 노트")
 
-  const NoteEditorPage({super.key, required this.note, this.startInTextView = false});
+  const NoteEditorPage({super.key, required this.note, this.startInTextView = false, this.openRecorder = false});
 
   @override
   State<NoteEditorPage> createState() => _NoteEditorPageState();
@@ -386,6 +387,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(notice), duration: Duration(seconds: 3)));
     }
     if (_docView && _dirtyRows.isNotEmpty) _recognizeDirty();
+    if (widget.openRecorder) _openRecs();
   }
 
   @override
