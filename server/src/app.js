@@ -347,7 +347,9 @@ export function createApp({
         });
         if (r.ok) {
           const j = await r.json();
-          const apk = (j.assets ?? []).find((a) => /\.apk$/i.test(a?.name ?? ''));
+          // 릴리스에 파일이 여럿이면 배포용(-nokey.apk)을 고른다. 시험용 파일은 알려 주지 않는다
+          const assets = (j.assets ?? []).filter((a) => /\.apk$/i.test(a?.name ?? '') && !/test/i.test(a.name));
+          const apk = assets.find((a) => /-nokey\.apk$/i.test(a.name)) ?? assets[0];
           const version = String(j.tag_name ?? '').replace(/^v/, '');
           // 받는 주소는 이 저장소의 릴리스 파일일 때만 알려 준다
           const okUrl = apk && String(apk.browser_download_url).startsWith(`https://github.com/${releaseRepo}/releases/download/`);

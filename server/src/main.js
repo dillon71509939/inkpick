@@ -6,6 +6,7 @@
 //   USER_QUOTA_MB     한 사람이 쓸 수 있는 양(MB). 기본 100. 0이면 제한 없음
 //   MAX_USERS         가입할 수 있는 사람 수. 기본 300. 0이면 제한 없음
 //   DEV_LOGIN=1       개발용 로그인 허용. 운영에서는 주지 않는다
+//   BACKUP_KEEP       날마다 뜨는 DB 백업을 며칠 치 남길지 (기본 7, 0이면 끔). DATA_DIR/backup 에 쌓인다
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,7 @@ import { Auth } from './auth.js';
 import { createApp } from './app.js';
 import { createStt } from './stt.js';
 import { createLlm } from './llm.js';
+import { scheduleBackups } from './backup.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT ?? 8080);
@@ -26,6 +28,9 @@ const maxUsers = number(process.env.MAX_USERS, 300);
 
 mkdirSync(dataDir, { recursive: true });
 const store = openDb(path.join(dataDir, 'inkpick.db'), { quotaBytes: Math.round(quotaMb * 1024 * 1024), maxUsers });
+// 날마다 DB를 한 벌 떠 둔다(BACKUP_KEEP=남길 개수, 0이면 끔)
+const backupKeep = number(process.env.BACKUP_KEEP, 7);
+if (backupKeep > 0) scheduleBackups(store.db, path.join(dataDir, 'backup'), { keep: backupKeep, log: (...a) => console.log(new Date().toISOString(), ...a) });
 const auth = new Auth({ secret: process.env.SESSION_SECRET ?? '', googleClientIds });
 const version = process.env.APP_VERSION || 'dev';
 const say = (...a) => console.log(new Date().toISOString(), ...a);

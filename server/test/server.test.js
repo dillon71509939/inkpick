@@ -983,3 +983,39 @@ test('비공개 저장소: 설치 파일을 서버가 받아 건넨다. 토큰�
     await open.stop();
   }
 });
+
+test('릴리스에 파일이 여럿이면 배포용만 알려 준다(시험용은 건너뛴다)', async () => {
+  const base = 'https://github.com/team/app/releases/download/v2.0.0/';
+  const fetchImpl = async () =>
+    new Response(JSON.stringify({ tag_name: 'v2.0.0', assets: [
+      { id: 1, name: 'app-v2.0.0-release-test.apk', size: 1, browser_download_url: base + 'app-v2.0.0-release-test.apk' },
+      { id: 2, name: 'app-v2.0.0-nokey.apk', size: 2, browser_download_url: base + 'app-v2.0.0-nokey.apk' },
+    ] }), { status: 200 });
+  const s = await start(':memory:', { appRelease: { repo: 'team/app' }, fetchImpl });
+  try {
+    assert.equal((await call(s.base, 'GET', '/api/app/latest')).json.url, base + 'app-v2.0.0-nokey.apk');
+  } finally {
+    await s.stop();
+  }
+});
+
+test('DB 백업: 하루에 한 벌, 오래된 것은 지운다. 뜬 파일은 그대로 열린다', async () => {
+  const { backupNow, toPrune } = await import('../src/backup.js');
+  const { mkdtempSync, readdirSync } = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'inkpick-bk-'));
+  const store = openDb(path.join(dir, 'live.db'));
+  const u = store.upsertUser({ sub: 'g:bk', email: 'bk@x.y', name: 'B' });
+  store.push(u.id, [{ kind: 'note', id: 'n1', data: { title: '백업할 노트' } }]);
+  const bdir = path.join(dir, 'backup');
+  const made = backupNow(store.db, bdir, { keep: 2, now: new Date('2026-12-24T03:00:00Z') });
+  assert.ok(made.endsWith('inkpick-2026-12-24.db'));
+  assert.equal(backupNow(store.db, bdir, { keep: 2, now: new Date('2026-12-24T09:00:00Z') }), null); // 같은 날은 다시 뜨지 않는다
+  backupNow(store.db, bdir, { keep: 2, now: new Date('2026-12-25T03:00:00Z') });
+  backupNow(store.db, bdir, { keep: 2, now: new Date('2026-12-26T03:00:00Z') });
+  assert.deepEqual(readdirSync(bdir).sort(), ['inkpick-2026-12-25.db', 'inkpick-2026-12-26.db']);
+  const copy = openDb(path.join(bdir, 'inkpick-2026-12-26.db'));
+  assert.equal(copy.pull(u.id, 0, 10).records[0].data.title, '백업할 노트');
+  assert.deepEqual(toPrune(['a.txt', 'inkpick-2026-01-02.db', 'inkpick-2026-01-01.db'], 1), ['inkpick-2026-01-01.db']);
+});

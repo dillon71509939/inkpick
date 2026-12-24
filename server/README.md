@@ -67,6 +67,7 @@
 | `GEMINI_MODEL`, `LLM_DAILY` | 쓸 모델(기본 `gemini-2.5-flash-lite`)과 한 사람의 하루 횟수(기본 300) |
 | `APP_RELEASE_REPO` | 앱의 새 버전을 알려 줄 때 볼 깃허브 저장소(기본 `dillon71509939/inkpick`). 저장소가 비공개면 앱의 업데이트 확인이 되지 않는다 |
 | `APP_RELEASE_TOKEN` | 저장소가 비공개일 때만. 그 저장소를 읽을 수만 있는 깃허브 토큰(fine-grained, Contents 읽기). 넣으면 서버가 설치 파일을 받아 앱에 건넨다(`/api/app/apk/버전`). **깃·채팅에 올리지 않는다** |
+| `BACKUP_KEEP` | 날마다 뜨는 DB 백업을 며칠 치 남길지(기본 7, 0이면 끔). `data/backup/inkpick-날짜.db`로 쌓인다. 같은 디스크라 디스크 고장은 못 막으므로 이 폴더를 다른 곳에도 복사해 두는 것이 좋다. 되살릴 때는 서버를 끄고 백업 파일을 `data/inkpick.db`로 바꿔 놓는다 |
 | `ADMIN_EMAILS` | 관리자 구글 이메일. 쉼표로 여러 명. 웹 설정에 "사용자와 사용량"이 보인다 |
 
 ### 녹음을 글로 바꾸기
