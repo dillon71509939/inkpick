@@ -1,0 +1,34 @@
+# 서명 키 지키기.
+#
+# 앱의 서명 키는 Actions 캐시에 들어 있고, 캐시는 7일 동안 아무도 꺼내 쓰지 않으면 지워진다.
+# 키가 지워지면 다음 빌드부터 서명이 달라져서, 깔려 있는 앱 위에 새 버전을 덮어 설치할 수 없게 된다
+# (지우고 다시 깔아야 하고, 로그인하지 않은 노트는 사라진다).
+# 그래서 사흘에 한 번 캐시를 꺼내 보기만 한다. 꺼내면 "쓴 날"이 새로 찍혀 지워지지 않는다.
+#
+# 더 확실한 방법: 저장소 Secret DEBUG_KEYSTORE_B64에 키를 넣어 두면 캐시와 상관없이 그 키를 쓴다.
+name: 서명 키 지키기
+
+on:
+  schedule:
+    - cron: '17 18 */3 * *' # 사흘마다 (한국 시간 새벽 3시 17분)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  touch:
+    runs-on: windows-latest # 캐시는 만든 운영체제에서만 꺼낼 수 있다(APK 빌드가 윈도우에서 돈다)
+    timeout-minutes: 5
+    steps:
+      - name: 서명 키 캐시 꺼내 보기
+        id: key
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: inkpick-debug-keystore-v1
+      - name: 결과
+        shell: pwsh
+        run: |
+          if ("${{ steps.key.outputs.cache-hit }}" -eq "true") { Write-Host "서명 키가 캐시에 있습니다." }
+          else { Write-Error "서명 키가 캐시에 없습니다. 다음 빌드는 새 키로 서명됩니다."; exit 1 }

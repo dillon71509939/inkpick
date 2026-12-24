@@ -20,6 +20,7 @@ import '../db/app_database.dart';
 import '../models/models.dart';
 import '../models/rec.dart';
 import 'llm_service.dart';
+import 'secret_store.dart';
 import '../sync/sync_config.dart';
 import '../sync/sync_records.dart';
 
@@ -210,7 +211,7 @@ class SyncService {
   // ------------------------------------------------------------ 시작과 로그인
   /// 앱을 켤 때 한 번 부른다.
   Future<void> init() async {
-    _token = (await _db.getSetting('sync_token')) ?? '';
+    _token = await SecretStore.read('sync_token');
     _since = int.tryParse((await _db.getSetting('sync_since')) ?? '') ?? 0;
     var device = await _db.getSetting('sync_device');
     if (device == null || device.isEmpty) {
@@ -255,7 +256,7 @@ class SyncService {
         await _db.setSetting('sync_since', '0');
       }
       _token = res['token'] as String;
-      await _db.setSetting('sync_token', _token);
+      await SecretStore.write('sync_token', _token);
       await _db.setSetting('sync_email', email);
       status.value = SyncStatus(signedIn: true, email: email);
       poke(Duration.zero);
@@ -283,7 +284,7 @@ class SyncService {
     _peers.clear();
     peers.value = const <Peer>[];
     invites.value = const <Invite>[];
-    await _db.setSetting('sync_token', '');
+    await SecretStore.write('sync_token', '');
     serverLlm.value = false;
     status.value = const SyncStatus();
     try {
@@ -291,6 +292,14 @@ class SyncService {
     } catch (_) {
       // 구글 쪽 로그아웃이 실패해도 이 앱에서는 이미 로그아웃됐다
     }
+  }
+
+  /// 계정을 지운다: 서버에 있는 내 노트·공유·사용 기록이 모두 지워지고 되돌릴 수 없다.
+  /// 이 기기에 있는 노트는 그대로 남는다(로그인하지 않은 상태로 돌아간다).
+  Future<void> deleteAccount() async {
+    final email = status.value.email;
+    await _request('DELETE', '/api/me', body: <String, dynamic>{'confirm': email});
+    await signOut();
   }
 
   // ------------------------------------------------------------ AI 대신 불러 주기
@@ -914,7 +923,7 @@ class SyncService {
       final fresh = res['token'];
       if (fresh is String && fresh.isNotEmpty) {
         _token = fresh;
-        await _db.setSetting('sync_token', fresh);
+        await SecretStore.write('sync_token', fresh);
       }
       unawaited(refreshServerLlm());
       final url = '${kSyncServer.replaceFirst('http', 'ws')}/ws?ticket=${res['ticket']}';

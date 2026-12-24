@@ -1,5 +1,6 @@
 // 설정: 일정 찾기·줄 간격·캘린더, AI(LLM), 학기 주차, 인식 모델, 과목과 약어 사전, 통계
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/services.dart';
 
 import '../db/app_database.dart';
@@ -11,6 +12,8 @@ import '../services/llm_service.dart';
 import '../services/schedule_service.dart';
 import '../services/sync_service.dart';
 import '../services/update_service.dart';
+import '../services/error_log.dart';
+import '../sync/sync_config.dart';
 import '../util/dates.dart';
 import 'intro_page.dart';
 import 'theme.dart';
@@ -520,6 +523,76 @@ class _SettingsPageState extends State<SettingsPage> {
     if (ok == true) await SyncService.instance.signOut();
   }
 
+  /// 계정 삭제: 되돌릴 수 없으므로 "삭제"를 직접 써야 진행한다.
+  Future<void> _deleteAccount() async {
+    final controller = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) => StatefulBuilder(
+        builder: (BuildContext c, StateSetter setDialog) => AlertDialog(
+          title: Text('계정 삭제'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '서버에 있는 내 노트, 공유, 녹음 글, 사용 기록이 모두 지워지고 되돌릴 수 없습니다. 내가 공유한 노트는 다른 사람에게서도 사라집니다.\n\n'
+                '이 기기에 있는 노트는 그대로 남습니다. 서버의 백업에서는 최대 7일 뒤에 지워집니다.',
+                style: TextStyle(height: 1.5),
+              ),
+              SizedBox(height: 14),
+              TextField(
+                controller: controller,
+                autofocus: true,
+                decoration: InputDecoration(labelText: '계속하려면 "삭제"라고 써 주세요', border: OutlineInputBorder()),
+                onChanged: (_) => setDialog(() {}),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text('취소')),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: kRed, foregroundColor: Colors.white),
+              onPressed: controller.text.trim() == '삭제' ? () => Navigator.of(ctx).pop(true) : null,
+              child: Text('계정 삭제'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await SyncService.instance.deleteAccount();
+      messenger.showSnackBar(SnackBar(content: Text('계정을 지웠습니다. 이 기기의 노트는 그대로 있습니다.')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text(e is SyncHttpException ? e.message : '지우지 못했습니다. 인터넷을 확인하고 다시 해 주세요.')));
+    }
+  }
+
+  Future<void> _openWeb(String path) async {
+    var ok = false;
+    try {
+      ok = await launchUrl(Uri.parse('$kSyncServer$path'), mode: LaunchMode.externalApplication);
+    } catch (_) {
+      // 브라우저가 없는 기기
+    }
+    if (!ok && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('브라우저를 열지 못했습니다. $kSyncServer$path')));
+    }
+  }
+
+  /// 문제가 생겼을 때 개발자에게 보낼 글(앱 버전, 최근 오류)을 복사한다. 키·토큰·이메일은 가려진다.
+  Future<void> _copyReport() async {
+    final status = SyncService.instance.status.value;
+    final text = await ErrorLog.report(
+      extra: '로그인: ${status.signedIn ? '함' : '안 함'} · AI: ${_settings.llmReady ? (_settings.usesServerLlm ? '서버' : '내 키') : '끔'}',
+    );
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('복사했습니다. 어떤 화면에서 무엇을 하다 생긴 일인지 한 줄 적어서 같이 보내 주세요.')));
+  }
+
   /// 로그인 상태와 동기화 상태. 상태가 바뀌면 이 부분만 다시 그린다.
   Widget _buildSync() {
     return ValueListenableBuilder<SyncStatus>(
@@ -553,6 +626,12 @@ class _SettingsPageState extends State<SettingsPage> {
               title: Text(s.email.isEmpty ? '로그인됨' : s.email),
               subtitle: Text('웹: memo.eskr.co.kr'),
               trailing: TextButton(onPressed: _signOut, child: Text('로그아웃')),
+            ),
+            ListTile(
+              leading: Icon(Icons.person_remove_outlined),
+              title: Text('계정 삭제'),
+              subtitle: Text('서버에 있는 내 노트와 기록을 모두 지웁니다'),
+              onTap: _deleteAccount,
             ),
             ListTile(
               leading: Icon(s.error != null ? Icons.cloud_off_outlined : Icons.cloud_done_outlined),
@@ -850,6 +929,30 @@ class _SettingsPageState extends State<SettingsPage> {
                   : Icon(Icons.chevron_right),
               onTap: _checkingUpdate ? null : _checkUpdate,
             ),
+          ),
+          ListTile(
+            leading: Icon(Icons.bug_report_outlined),
+            title: Text('문제 보고 내용 복사'),
+            subtitle: Text('앱 버전과 최근 오류를 복사합니다. 노트 내용은 들어가지 않고, 키와 이메일은 가려집니다'),
+            onTap: _copyReport,
+          ),
+          ListTile(
+            leading: Icon(Icons.description_outlined),
+            title: Text('이용약관'),
+            trailing: Icon(Icons.open_in_new, size: 18),
+            onTap: () => _openWeb('/terms.html'),
+          ),
+          ListTile(
+            leading: Icon(Icons.privacy_tip_outlined),
+            title: Text('개인정보 처리방침'),
+            trailing: Icon(Icons.open_in_new, size: 18),
+            onTap: () => _openWeb('/privacy.html'),
+          ),
+          ListTile(
+            leading: Icon(Icons.code),
+            title: Text('오픈소스 라이선스'),
+            trailing: Icon(Icons.chevron_right),
+            onTap: () => showLicensePage(context: context, applicationName: '잉크픽', applicationVersion: kAppVersion),
           ),
           ListTile(
             leading: Icon(Icons.info_outline),

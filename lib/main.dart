@@ -1,15 +1,28 @@
 // 잉크픽 — 손으로 쓰면 텍스트로 바꾸고, 쓰는 중에 일정을 찾아 캘린더에 넣어 주는 필기 노트앱
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'db/app_database.dart';
 import 'services/rec_service.dart';
+import 'services/error_log.dart';
 import 'services/sync_service.dart';
 import 'ui/splash_page.dart';
 import 'ui/theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 앱에서 난 오류를 기기에 적어 둔다(밖으로 보내지 않는다. 설정의 "문제 보고"에서 사용자가 복사할 때만 쓴다)
+  final previous = FlutterError.onError;
+  FlutterError.onError = (FlutterErrorDetails details) {
+    ErrorLog.add(details.exceptionAsString(), details.stack);
+    previous?.call(details);
+  };
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    ErrorLog.add(error, stack);
+    return false; // 원래 하던 처리(기록 출력)도 그대로 하게 둔다
+  };
   // 저장해 둔 화면 모드(자동/라이트/다크)를 먼저 읽는다. 못 읽으면 자동으로 시작한다.
   try {
     appThemeMode.value = themeModeFromName(await AppDatabase.instance.getSetting('theme_mode'));

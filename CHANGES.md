@@ -1,3 +1,18 @@
+# v1.12.1 → v1.13.0 변경 내용 (2026-12-24): 배포를 위한 보강
+
+| 항목 | 넣은 것 | 파일 |
+|---|---|---|
+| 토큰·키 암호화 | 로그인 토큰과 AI 키를 안드로이드 키 저장소로 암호화해 둔다. 예전에 DB에 평문으로 있던 값은 처음 켤 때 옮기고 지운다 | `lib/services/secret_store.dart` |
+| 계정 삭제 | 앱 설정에서 계정을 지울 수 있다("삭제"를 써야 진행) | `lib/ui/settings_page.dart`, `lib/services/sync_service.dart` |
+| 이용약관 | 약관 페이지를 만들고 앱·웹의 로그인 화면과 설정에 연결. 처리방침에 백업 보관 기간 반영 | `server/public/terms.html`, `server/public/privacy.html` |
+| 문제 보고 | 앱에서 난 오류를 최근 20개까지 기기에 적어 두고, 설정에서 복사할 수 있다. 키·토큰·이메일은 가린다. 밖으로 자동 전송하지 않는다 | `lib/services/error_log.dart`, `lib/util/scrub.dart` |
+| 오픈소스 라이선스 | 설정 > 앱 정보 | `lib/ui/settings_page.dart` |
+| 서버 백업 | 날마다 DB를 한 벌 떠서 7일 치를 남긴다 | `server/src/backup.js` |
+| 서명 키 지키기 | 사흘마다 캐시를 꺼내 봐서 서명 키가 지워지지 않게 한다 | `.github/workflows/keep-signing-key.yml` |
+| 시험용 릴리스 빌드 | 디버그가 아닌 빌드를 같이 만들어 릴리스에 올린다(시험용. 앱 안의 업데이트는 받지 않는다) | `.github/workflows/release-apk.yml` |
+
+---
+
 # v1.12.0 → v1.12.1 변경 내용 (2026-12-23)
 
 | 항목 | 넣은 것 | 파일 |

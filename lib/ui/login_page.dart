@@ -125,7 +125,7 @@ class _LoginPageState extends State<LoginPage> {
                           ),
                           const SizedBox(height: 10),
                           const Text(
-                            '비밀번호를 따로 만들지 않습니다. 이 기기에 있던 노트도 함께 올라갑니다.',
+                            '비밀번호를 따로 만들지 않습니다. 이 기기에 있던 노트도 함께 올라갑니다.\n로그인하면 이용약관과 개인정보 처리방침(설정 > 앱 정보)에 동의한 것으로 봅니다.',
                             textAlign: TextAlign.center,
                             style: TextStyle(color: kOnNavyMuted, fontSize: 12.5, height: 1.5),
                           ),

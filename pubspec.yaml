@@ -1,7 +1,7 @@
 name: inkpick
 description: "잉크픽 — 손으로 쓴 필기를 텍스트 문서로 바꾸고, 쓰는 중에 일정을 찾아 캘린더와 플래너에 넣어 주는 필기 노트앱"
 publish_to: "none"
-version: 1.12.1+39
+version: 1.13.0+40
 
 environment:
   sdk: ">=3.5.0 <4.0.0"
@@ -24,6 +24,8 @@ dependencies:
   audioplayers: ^6.8.0 # 녹음 다시 듣기
   open_filex: ^4.4.0 # 받은 새 버전의 설치 화면 열기
   wakelock_plus: ^1.2.0 # 녹음하는 동안 화면 켜 두기
+  flutter_secure_storage: ^9.2.2 # 로그인 토큰과 AI 키를 암호화해 저장
+  url_launcher: ^6.3.0 # 이용약관·처리방침 열기
 
 dev_dependencies:
   flutter_test:

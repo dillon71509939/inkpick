@@ -137,6 +137,36 @@ jobs:
           Remove-Item apk-check, apk-check.zip -Recurse -Force
           Write-Host ("{0}: {1:N0} MB, 키 없음" -f $apk, ((Get-Item $apk).Length / 1MB))
 
+      # 시험용 릴리스 빌드. 디버그 빌드보다 훨씬 작고 빠르며, 남이 기기에 연결해 앱 자료를 꺼내 볼 수 없다.
+      # 예전에 릴리스 빌드가 켜자마자 꺼진 적이 있어(코드 줄이기 의심) 줄이기를 끄고 만든다.
+      # 기기에서 확인되기 전까지는 배포용이 아니다: 이름에 test를 붙여 앱 안의 업데이트가 이 파일을 받지 않게 한다.
+      # 실패해도 배포용(디버그) 릴리스는 그대로 나간다.
+      - name: 시험용 릴리스 APK 빌드
+        if: steps.ver.outputs.exists == 'false'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $g = "android/app/build.gradle.kts"
+          $txt = [System.IO.File]::ReadAllText($g)
+          if ($txt -notmatch 'isMinifyEnabled') {
+            $txt = [regex]::Replace($txt, 'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)', "signingConfig = signingConfigs.getByName(`"debug`")`n            isMinifyEnabled = false`n            isShrinkResources = false")
+            [System.IO.File]::WriteAllText($g, $txt)
+          }
+          flutter build apk --release --target-platform android-arm64
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $rel = "inkpick-v${{ steps.ver.outputs.version }}-release-test.apk"
+          Copy-Item build/app/outputs/flutter-apk/app-release.apk $rel
+          # 이 파일에도 키가 없는지 같은 방법으로 본다
+          Copy-Item $rel rel-check.zip
+          Expand-Archive rel-check.zip -DestinationPath rel-check -Force
+          $pattern = 'AIza[0-9A-Za-z_\-]{35}|sk-ant-api[0-9]{2}-[0-9A-Za-z_\-]{40,}|GOCSPX-[0-9A-Za-z_\-]{20,}'
+          foreach ($f in @(Get-Item $rel) + @(Get-ChildItem rel-check -Recurse -File)) {
+            $text = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($f.FullName))
+            if ($text -cmatch $pattern) { Remove-Item $rel; Write-Error "시험용 APK 안에 키로 보이는 글이 있습니다. 올리지 않습니다."; exit 1 }
+          }
+          Remove-Item rel-check, rel-check.zip -Recurse -Force
+          Write-Host ("{0}: {1:N0} MB" -f $rel, ((Get-Item $rel).Length / 1MB))
+
       - name: 릴리스 만들기
         if: steps.ver.outputs.exists == 'false'
         shell: pwsh
@@ -149,7 +179,10 @@ jobs:
           - 손글씨 인식과 일정 찾기는 그대로 됩니다.
           - AI 교정·정리·요약은 로그인하면 키 없이 쓸 수 있고(서버에 켜져 있을 때), 설정 > AI에 자신의 키를 넣어도 됩니다.
           - 바뀐 내용은 저장소의 CHANGES.md 맨 위 항목에 있습니다.
+          - 이름에 release-test가 붙은 파일은 시험용입니다. 받지 마세요.
           "@
           $notes = ($notes -split "`n" | ForEach-Object { $_.TrimStart() }) -join "`n"
           Set-Content -Path release_notes.md -Value $notes -Encoding utf8
-          gh release create "v$ver" "inkpick-v$ver-nokey.apk" --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "잉크픽 v$ver" --notes-file release_notes.md
+          $files = @("inkpick-v$ver-nokey.apk")
+          if (Test-Path "inkpick-v$ver-release-test.apk") { $files += "inkpick-v$ver-release-test.apk" }
+          gh release create "v$ver" @files --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "잉크픽 v$ver" --notes-file release_notes.md

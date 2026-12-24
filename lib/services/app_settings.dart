@@ -1,6 +1,7 @@
 // 앱 설정. DB의 settings 테이블에 문자열로 저장한다.
 import '../db/app_database.dart';
 import 'llm_service.dart';
+import 'secret_store.dart';
 
 class AppSettings {
   bool suggestEnabled; // 필기 중 실시간으로 일정을 찾는다
@@ -60,7 +61,7 @@ class AppSettings {
     s.calendarSync = (await db.getSetting('calendar_sync')) != '0';
     s.autoReview = (await db.getSetting('auto_review')) == '1';
     s.penOnly = (await db.getSetting('pen_only')) == '1';
-    s.llmApiKey = ((await db.getSetting('llm_api_key')) ?? '').trim();
+    s.llmApiKey = (await SecretStore.read('llm_api_key')).trim();
     // 키 칸에 다른 글이 잘못 저장돼 있으면 버린다(앱에 들어 있는 키가 있으면 그것을 쓰게 된다)
     if (!LlmService.looksLikeKey(s.llmApiKey)) s.llmApiKey = '';
     final enabled = await db.getSetting('llm_enabled');
@@ -69,7 +70,7 @@ class AppSettings {
     final model = ((await db.getSetting('llm_model')) ?? '').trim();
     if (model.isNotEmpty) s.llmModel = model;
     s.userName = ((await db.getSetting('user_name')) ?? '').trim();
-    s.serverLlm = (await db.getSetting('server_llm')) == '1' && ((await db.getSetting('sync_token')) ?? '').isNotEmpty;
+    s.serverLlm = (await db.getSetting('server_llm')) == '1' && (await SecretStore.read('sync_token')).isNotEmpty;
     return s;
   }
 
@@ -84,7 +85,7 @@ class AppSettings {
     await db.setSetting('auto_review', autoReview ? '1' : '0');
     await db.setSetting('pen_only', penOnly ? '1' : '0');
     await db.setSetting('llm_enabled', llmEnabled ? '1' : '0');
-    await db.setSetting('llm_api_key', llmApiKey.trim());
+    await SecretStore.write('llm_api_key', llmApiKey.trim());
     await db.setSetting('llm_model', llmModel.trim());
     await db.setSetting('user_name', userName.trim());
   }
