@@ -24,7 +24,7 @@ dependencies:
   audioplayers: ^6.8.0 # 녹음 다시 듣기
   open_filex: ^4.4.0 # 받은 새 버전의 설치 화면 열기
   wakelock_plus: ^1.2.0 # 녹음하는 동안 화면 켜 두기
-  flutter_secure_storage: ^9.2.2 # 로그인 토큰과 AI 키를 암호화해 저장
+  flutter_secure_storage: ^11.2.0 # 로그인 토큰과 AI 키를 암호화해 저장
   url_launcher: ^6.3.0 # 이용약관·처리방침 열기
 
 dev_dependencies:
