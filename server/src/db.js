@@ -377,6 +377,15 @@ export class Store {
     return r && r.deleted === 0 ? JSON.parse(r.data) : null;
   }
 
+  /**
+   * 이 레코드가 지금 어느 노트에 딸려 있는가. 없는 레코드면 undefined, 노트에 딸리지 않았으면 null.
+   * 같이 쓰는 사람이 "자기가 들어와 있는 노트의 것"이라고 하면서 주인의 다른 노트에 있는 레코드를 고치지 못하게 할 때 쓴다.
+   */
+  noteOfRecord(ownerId, kind, id) {
+    const r = this.q.get.get(ownerId, kind, id);
+    return r ? (r.note_id ?? null) : undefined;
+  }
+
   /** 내 노트가 맞는가(레코드가 있고 지워지지 않았는가) */
   ownsNote(ownerId, noteId) {
     const r = this.q.get.get(ownerId, 'note', noteId);

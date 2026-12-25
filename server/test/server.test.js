@@ -548,7 +548,7 @@ test('접속 표시: 같은 노트를 보는 사람끼리만 커서가 전해지
     assert.equal(seen.x, 10);
     // ann은 bob의 커서를 본다
     const cursor = await a.next();
-    assert.deepEqual([cursor.user.email, cursor.x, cursor.y, cursor.typing], ['bob@example.com', 30.3, 40, true]);
+    assert.deepEqual([cursor.user.email, cursor.x, cursor.y, cursor.typing], ['bo***@example.com', 30.3, 40, true]);
     // bob이 노트를 닫으면 ann에게 "나갔다"가 간다
     say(b, { note: null });
     const gone = await a.next();
@@ -1018,4 +1018,74 @@ test('DB 백업: 하루에 한 벌, 오래된 것은 지운다. 뜬 파일은 �
   const copy = openDb(path.join(bdir, 'inkpick-2026-12-26.db'));
   assert.equal(copy.pull(u.id, 0, 10).records[0].data.title, '백업할 노트');
   assert.deepEqual(toPrune(['a.txt', 'inkpick-2026-01-02.db', 'inkpick-2026-01-01.db'], 1), ['inkpick-2026-01-01.db']);
+});
+
+test('보안: 같이 쓰는 사람이 주인의 다른 노트에 있는 레코드를 고치거나 지울 수 없다', async () => {
+  const s = await start(':memory:');
+  try {
+    const owner = await login(s.base, 'own9');
+    const guest = await login(s.base, 'gst9');
+    const push = (token, records) => call(s.base, 'POST', '/api/sync', { token, body: { device: 'd', caps: ['image', 'rec'], records } });
+    await push(owner, [
+      { kind: 'note', id: 'shared1', data: { title: '같이 쓰는 노트' } },
+      { kind: 'note', id: 'private1', data: { title: '혼자 쓰는 노트' } },
+      { kind: 'stroke', id: 'secretstroke', noteId: 'private1', data: { p: [1, 2, 3] } },
+      { kind: 'line', id: 'secretline', noteId: 'private1', data: { t: '비밀 글' } },
+      { kind: 'stroke', id: 'sharedstroke', noteId: 'shared1', data: { p: [4, 5, 6] } },
+    ]);
+    const link = (await call(s.base, 'POST', '/api/notes/shared1/share', { token: owner, body: { on: true, role: 'edit' } })).json.link.token;
+    assert.equal((await call(s.base, 'POST', '/api/join', { token: guest, body: { token: link } })).status, 200);
+
+    // 공유받은 노트의 것이라고 하면서, 주인의 다른 노트에 있는 레코드 번호를 댄다
+    const attack = await push(guest, [
+      { kind: 'stroke', id: 'secretstroke', noteId: 'shared1', deleted: true },
+      { kind: 'line', id: 'secretline', noteId: 'shared1', data: { t: '바꿔치기' } },
+      { kind: 'stroke', id: 'sharedstroke', noteId: 'shared1', data: { p: [7, 8, 9] } }, // 이것은 정상
+      { kind: 'stroke', id: 'newstroke', noteId: 'shared1', data: { p: [0] } }, // 이것도 정상
+    ]);
+    assert.equal(attack.status, 200);
+    assert.deepEqual(attack.json.refused.map((r) => r.id).sort(), ['secretline', 'secretstroke']);
+    const mine = (await call(s.base, 'GET', '/api/sync?since=0', { token: owner })).json.records;
+    const by = (id) => mine.find((r) => r.id === id);
+    assert.equal(by('secretstroke').deleted, false);
+    assert.equal(by('secretstroke').noteId, 'private1');
+    assert.equal(by('secretline').data.t, '비밀 글');
+    assert.deepEqual(by('sharedstroke').data.p, [7, 8, 9]);
+    assert.ok(by('newstroke'));
+
+    // 주인이 노트를 지운 뒤에는 같이 쓰던 사람이 더 쓰지 못한다
+    await push(owner, [{ kind: 'note', id: 'shared1', deleted: true }]);
+    const late = await push(guest, [{ kind: 'stroke', id: 'late1', noteId: 'shared1', data: { p: [1] } }]);
+    assert.ok(late.json.refused.some((r) => r.id === 'late1') || !(await call(s.base, 'GET', '/api/sync?since=0', { token: owner })).json.records.some((r) => r.id === 'late1'));
+  } finally {
+    await s.stop();
+  }
+});
+
+test('보안: 주인이 아닌 사람에게는 다른 사람의 이메일을 가리고, 수락 전 초대와 링크 글자를 보여 주지 않는다', async () => {
+  const { maskEmail } = await import('../src/app.js');
+  assert.equal(maskEmail('dillon@example.com'), 'di***@example.com');
+  assert.equal(maskEmail(''), '');
+  const s = await start(':memory:');
+  try {
+    const owner = await login(s.base, 'ownm');
+    const guest = await login(s.base, 'gstm');
+    await call(s.base, 'POST', '/api/sync', { token: owner, body: { device: 'd', records: [{ kind: 'note', id: 'nm1', data: { title: 't' } }] } });
+    const link = (await call(s.base, 'POST', '/api/notes/nm1/share', { token: owner, body: { on: true, role: 'view' } })).json.link.token;
+    await call(s.base, 'POST', '/api/notes/nm1/members', { token: owner, body: { email: 'pending.person@example.com', role: 'edit' } });
+    await call(s.base, 'POST', '/api/join', { token: guest, body: { token: link } });
+    const seen = (await call(s.base, 'GET', '/api/notes/nm1/share', { token: guest })).json;
+    const text = JSON.stringify(seen);
+    assert.ok(!text.includes(link));
+    assert.ok(!text.includes('pending.person'));
+    assert.ok(!text.includes('ownm@example.com'));
+    assert.ok(text.includes('gstm@example.com')); // 자기 이메일은 그대로(나가기에 쓴다)
+    assert.equal(seen.owner.email, 'ow***@example.com');
+    // 주인은 전부 본다
+    const full = (await call(s.base, 'GET', '/api/notes/nm1/share', { token: owner })).json;
+    assert.ok(JSON.stringify(full).includes('pending.person@example.com'));
+    assert.equal(full.link.token, link);
+  } finally {
+    await s.stop();
+  }
 });

@@ -23,7 +23,7 @@ jobs:
     steps:
       - name: 서명 키 캐시 꺼내 보기
         id: key
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.android/debug.keystore
           key: inkpick-debug-keystore-v1

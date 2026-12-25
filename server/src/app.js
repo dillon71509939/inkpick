@@ -52,13 +52,14 @@ const SECURITY_HEADERS = {
  */
 // Cloudflare가 끼워 넣는 것(방문 통계, 봇 확인)도 허용한다. 페이지 안에 직접 적힌 스크립트는
 // 요청마다 새로 만든 표식(nonce)이 붙은 것만 실행된다: Cloudflare는 이 머리말에서 표식을 읽어 자기 스크립트에 붙인다.
-const csp = (nonce) =>
+const csp = (nonce, host = '') =>
   [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}' https://accounts.google.com/gsi/client https://static.cloudflareinsights.com`,
     "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style",
     "frame-src https://accounts.google.com/gsi/",
-    "connect-src 'self' wss: https://accounts.google.com/gsi/ https://cloudflareinsights.com",
+    // 실시간 연결은 이 서버로만(다른 곳으로 내용을 흘려보내는 통로가 되지 않게)
+    `connect-src 'self'${/^[A-Za-z0-9.-]+(:\d+)?$/.test(host) ? ` wss://${host} ws://${host}` : ''} https://accounts.google.com/gsi/ https://cloudflareinsights.com`,
     "img-src 'self' data: https://*.googleusercontent.com",
     "media-src 'self' blob:", // 올린 녹음 파일을 그 자리에서 들어 보기
     "object-src 'none'",
@@ -70,6 +71,12 @@ const MAX_RECORDS = 2000; // 한 번에 보낼 수 있는 레코드 수
 const MAX_RECORD_BYTES = 512 * 1024; // 레코드 하나의 최대 크기
 const ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/;
+/** 이메일을 남에게 보여 줄 때: 앞 두 글자만 남긴다(di***@gmail.com). 누구인지 짐작은 되지만 주소를 가져갈 수는 없다 */
+export const maskEmail = (email) => {
+  const [name, domain] = String(email ?? '').split('@');
+  if (!name || !domain) return '';
+  return `${name.slice(0, 2)}***@${domain}`;
+};
 /** 같이 쓰는 사람이 바꿀 수 없는 노트 정보(주인의 정리 방식): 폴더, 즐겨찾기, 휴지통 */
 const OWNER_FIELDS = ['subject', 'fav', 'trashedAt'];
 
@@ -261,7 +268,8 @@ export function createApp({
       type: 'presence',
       note,
       id: ws.connection,
-      user: { name: user?.name ?? '', email: user?.email ?? '' },
+      // 같은 노트를 보는 사람끼리도 이메일 주소는 가려서 전한다(링크로 들어온 모르는 사람일 수 있다)
+      user: { name: user?.name ?? '', email: maskEmail(user?.email) },
       x: num(m.x),
       y: num(m.y),
       typing: m.typing === true,
@@ -551,6 +559,20 @@ export function createApp({
               refused.push({ kind: r.kind, id: r.id });
               continue;
             }
+            // 주인이 이미 지운 노트에는 더 쓰지 못한다(지워진 노트에 내용을 쌓아 주인의 자리를 채우는 일을 막는다)
+            if (!store.ownsNote(access.ownerId, noteId)) {
+              refused.push({ kind: r.kind, id: r.id });
+              continue;
+            }
+            // 같은 번호의 레코드가 주인의 다른 노트에 이미 있으면 받지 않는다.
+            // 받으면 "들어와 있는 노트의 것"이라고 속여 주인의 다른 노트에 있는 획·줄·그림을 고치거나 지울 수 있다
+            if (r.kind !== 'note') {
+              const home = store.noteOfRecord(access.ownerId, r.kind, r.id);
+              if (home !== undefined && home !== noteId) {
+                refused.push({ kind: r.kind, id: r.id });
+                continue;
+              }
+            }
             ownerId = access.ownerId;
             if (r.kind === 'note') {
               const current = store.noteData(ownerId, r.id) ?? {};
@@ -753,7 +775,14 @@ export function createApp({
         const s = store.shareInfo(access.ownerId, noteId);
         const owner = store.user(access.ownerId);
         // 링크 글자는 주인에게만 보여 준다
-        return { role: access.role, owner: { name: owner?.name ?? '', email: owner?.email ?? '' }, link: isOwner ? s.link : { on: s.link.on, role: s.link.role }, members: s.members };
+        if (isOwner) return { role: access.role, owner: { name: owner?.name ?? '', email: owner?.email ?? '' }, link: s.link, members: s.members };
+        // 주인이 아닌 사람에게는: 링크 글자를 주지 않고, 다른 사람의 이메일은 가리고, 아직 수락하지 않은 초대는 보여 주지 않는다
+        return {
+          role: access.role,
+          owner: { name: owner?.name ?? '', email: maskEmail(owner?.email) },
+          link: { on: s.link.on, role: s.link.role },
+          members: s.members.filter((m) => m.email === myEmail || !m.pending).map((m) => (m.email === myEmail ? m : { ...m, email: maskEmail(m.email) })),
+        };
       };
 
       if (what === 'share' && req.method === 'GET') return send(res, 200, info());
@@ -931,7 +960,7 @@ export function createApp({
       if (isPage) body = Buffer.from(await withVersions(body.toString('utf8')));
       res.writeHead(200, {
         ...SECURITY_HEADERS,
-        ...(isPage ? { 'content-security-policy': csp(randomBytes(16).toString('base64')) } : {}),
+        ...(isPage ? { 'content-security-policy': csp(randomBytes(16).toString('base64'), String(req.headers.host ?? '')) } : {}),
         'content-type': MIME[path.extname(file)] ?? 'application/octet-stream',
         // 페이지는 매번 새로 받고, 지문이 붙은 파일(?v=…)은 내용이 바뀌면 주소가 바뀌니 오래 보관해도 된다
         // 글꼴 파일은 이름이 바뀌지 않는 한 내용도 같으므로 한 달 보관한다

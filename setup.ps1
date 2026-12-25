@@ -49,6 +49,8 @@ if ($add -ne "") {
     $xml = $re.Replace($xml, { param($m) $m.Value + $add }, 1)
 }
 $xml = [regex]::Replace($xml, 'android:label="[^"]*"', 'android:label="잉크픽"')
+# 암호화되지 않은 연결(http)은 아예 못 쓰게 한다. 앱은 https로만 서버와 이야기한다
+if ($xml -notmatch 'usesCleartextTraffic') { $xml = $xml -replace '<application', '<application android:usesCleartextTraffic="false"' }
 [System.IO.File]::WriteAllText($manifestPath, $xml, $utf8)
 Write-Host "AndroidManifest.xml 설정 완료 (인터넷·캘린더 권한, 앱 이름)"
 

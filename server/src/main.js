@@ -67,6 +67,12 @@ server.listen(port, () => {
   if (googleClientIds.length === 0 && !devLogin) console.log('경고: GOOGLE_CLIENT_IDS가 없어 아무도 로그인할 수 없습니다.');
 });
 
+// 어디선가 처리하지 못한 오류가 나도 서버 전체가 꺼지지 않게 한다(요청 하나 때문에 모두가 끊기는 일을 막는다).
+// 기록만 남기고 계속 돈다. 내용에 사용자 글이 섞일 수 있어 오류의 종류와 위치만 적는다
+process.on('unhandledRejection', (e) => {
+  console.log(new Date().toISOString(), '처리하지 못한 오류:', e instanceof Error ? `${e.name}: ${e.message}`.slice(0, 300) : typeof e, e instanceof Error ? String(e.stack).split('\n').slice(1, 4).join(' | ') : '');
+});
+
 // 컨테이너가 멈출 때 하던 일을 마치고 DB를 닫는다
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.on(signal, () => {
