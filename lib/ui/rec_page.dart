@@ -20,7 +20,10 @@ class RecPage extends StatefulWidget {
   final bool readOnly; // 보기만 할 수 있는 공유 노트
   final String? openId; // 처음에 펼쳐 둘 녹음
 
-  const RecPage({super.key, required this.note, this.readOnly = false, this.openId});
+  /// 녹음의 글을 노트에 넣어 달라는 요청(필기 화면이 노트의 맨 아래에 붙인다). 없으면 그 메뉴를 보이지 않는다.
+  final void Function(List<String> lines)? onInsert;
+
+  const RecPage({super.key, required this.note, this.readOnly = false, this.openId, this.onInsert});
 
   @override
   State<RecPage> createState() => _RecPageState();
@@ -218,6 +221,44 @@ class _RecPageState extends State<RecPage> {
   Future<void> _copy(NoteRec rec) async {
     await Clipboard.setData(ClipboardData(text: recPlainText(rec, withTime: true)));
     _toast('글을 복사했습니다.');
+  }
+
+  /// 요약이나 글 전체를 노트의 맨 아래에 글 줄로 넣는다.
+  Future<void> _insert(NoteRec rec) async {
+    final insert = widget.onInsert;
+    if (insert == null) return;
+    final what = await showDialog<String>(
+      context: context,
+      builder: (BuildContext ctx) => SimpleDialog(
+        title: Text('노트에 넣기'),
+        children: [
+          if (rec.summary.trim().isNotEmpty)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(ctx, 'summary'),
+              child: ListTile(
+                leading: Icon(Icons.auto_awesome_outlined),
+                title: Text('요약'),
+                subtitle: Text('${rec.summary.trim().split('\n').length}줄'),
+                contentPadding: EdgeInsets.zero,
+              ),
+            ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, 'all'),
+            child: ListTile(
+              leading: Icon(Icons.notes),
+              title: Text('글 전체'),
+              subtitle: Text('${rec.segs.length}마디 · 긴 녹음은 줄이 많아집니다'),
+              contentPadding: EdgeInsets.zero,
+            ),
+          ),
+          SimpleDialogOption(onPressed: () => Navigator.pop(ctx), child: Text('취소')),
+        ],
+      ),
+    );
+    if (what == null) return;
+    final lines = <String>['[${rec.title.isEmpty ? '녹음' : rec.title}]', ...wrapForNote(what == 'summary' ? rec.summary : recPlainText(rec))];
+    insert(lines);
+    _toast('노트의 맨 아래에 ${lines.length}줄을 넣었습니다.');
   }
 
   Future<void> _findSchedules(NoteRec rec) async {
@@ -510,11 +551,14 @@ class _RecPageState extends State<RecPage> {
             tooltip: '더 보기',
             onSelected: (String v) {
               if (v == 'rename') _rename(rec);
+              if (v == 'insert') _insert(rec);
               if (v == 'again') _transcribe(rec);
               if (v == 'delete') _delete(rec);
             },
             itemBuilder: (BuildContext ctx) => <PopupMenuEntry<String>>[
               PopupMenuItem<String>(value: 'rename', child: ListTile(leading: Icon(Icons.edit_outlined), title: Text('이름 바꾸기'), dense: true)),
+              if (rec.hasText && widget.onInsert != null)
+                PopupMenuItem<String>(value: 'insert', child: ListTile(leading: Icon(Icons.playlist_add), title: Text('노트에 넣기'), dense: true)),
               if (rec.hasAudio && rec.status != RecStatus.sending && rec.status != RecStatus.working)
                 PopupMenuItem<String>(
                   value: 'again',

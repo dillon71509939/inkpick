@@ -1,3 +1,16 @@
+# v1.13.1 → v1.14.0 변경 내용 (2026-12-25): 녹음과 노트 잇기, 웹 어두운 종이
+
+| 항목 | 넣은 것 | 파일 |
+|---|---|---|
+| 녹음 글을 노트에 넣기 | 녹음 화면의 ⋯ 메뉴 "노트에 넣기": 요약이나 글 전체를 노트의 맨 아래에 글 줄로 붙인다(긴 문장은 나눠서) | `lib/util/rec_text.dart`(`appendTextToNote`, `wrapForNote`), `lib/ui/rec_page.dart` |
+| 녹음에서 한 말로 찾기 | 노트 찾기가 녹음의 제목·요약·말한 글도 본다. 목록에 "녹음 n" 표시 | `lib/ui/notes_page.dart`, `lib/util/rec_text.dart`(`recMatch`), `server/public/app.js` |
+| 웹: 어두운 종이 | 어두운 화면에서 종이도 어둡게 하고 검정 펜은 화면에서만 밝게 그린다(저장된 색은 그대로). 목록의 작은 그림과 펜 색 단추도 같이 | `server/public/app.js`(`ink`, `PAPER`), `server/public/style.css` |
+| 웹: 문서 칸 머리 | 탭이 셋이 되면서 글자가 세로로 꺾이던 것 고침. 녹음 탭에서는 날짜 모음을 숨김 | `server/public/style.css` |
+| 웹: 폰 화면 윗줄 | 이름표·새 노트·계정이 겹치던 것 정리(계정은 동그라미만) | `server/public/style.css` |
+| 웹: 목록 | 녹음이 있는 노트에 마이크 표시 | `server/public/app.js` |
+
+---
+
 # v1.13.0 → v1.13.1 변경 내용 (2026-12-25): 보안 점검에서 찾은 것 고침
 
 | 항목 | 문제 | 고친 것 | 파일 |

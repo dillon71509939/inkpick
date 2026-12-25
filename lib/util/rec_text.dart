@@ -2,6 +2,7 @@
 import '../models/models.dart';
 import '../models/rec.dart';
 import '../parser/schedule_parser.dart';
+import 'ink_rows.dart';
 
 /// 1분 5초 → "1:05", 1시간 2분 3초 → "1:02:03"
 String clock(int ms) {
@@ -119,4 +120,75 @@ int durationFromSegs(List<RecSeg> segs, int fallback) {
     if (g.e > end) end = g.e;
   }
   return end;
+}
+
+// ------------------------------------------------------------ 찾기
+/// 녹음들 가운데 검색어가 들어 있는 첫 글(제목, 요약의 한 줄, 말한 마디). 없으면 null.
+String? recMatch(Iterable<NoteRec>? recs, String query) {
+  final q = query.trim().toLowerCase();
+  if (q.isEmpty || recs == null) return null;
+  for (final r in recs) {
+    if (r.title.toLowerCase().contains(q)) return r.title;
+    for (final l in r.summary.split('\n')) {
+      if (l.toLowerCase().contains(q)) return l.trim();
+    }
+    for (final g in r.segs) {
+      if (g.t.toLowerCase().contains(q)) return g.t;
+    }
+  }
+  return null;
+}
+
+// ------------------------------------------------------------ 노트에 넣기
+/// 긴 글을 한 줄에 [width]자쯤 되게 나눈다. 띄어쓰기에서 끊고, 띄어쓰기가 없으면 글자 수로 끊는다.
+/// "- "로 시작하는 항목이 넘어가면 다음 줄은 두 칸 들여 쓴다.
+List<String> wrapForNote(String text, {int width = 30}) {
+  final out = <String>[];
+  for (final raw in text.split('\n')) {
+    var rest = raw.trimRight();
+    if (rest.trim().isEmpty) continue;
+    final indent = rest.trimLeft().startsWith('- ') ? '  ' : '';
+    var first = true;
+    while (rest.length > width) {
+      var cut = rest.lastIndexOf(' ', width);
+      if (cut < width ~/ 2) cut = width; // 끊을 띄어쓰기가 너무 앞이면 글자 수로
+      out.add((first ? '' : indent) + rest.substring(0, cut).trimRight());
+      rest = rest.substring(cut).trimLeft();
+      first = false;
+    }
+    if (rest.isNotEmpty) out.add((first ? '' : indent) + rest);
+  }
+  return out;
+}
+
+/// 글 줄들을 노트의 맨 아래에 키보드로 쓴 줄처럼 붙인다(있던 내용과 한 줄 띄운다). 붙인 줄 번호들을 돌려준다.
+List<int> appendTextToNote(Note note, List<String> texts, {double x = 28}) {
+  final rowH = note.rowHeight;
+  var bottom = 0.0;
+  final used = <int>{...note.lines.keys};
+  for (final s in note.strokes) {
+    if (s.points.isEmpty) continue;
+    if (s.maxY > bottom) bottom = s.maxY;
+    used.add(s.row ?? s.rowFor(rowH));
+  }
+  for (final l in note.lines.values) {
+    final y = l.y;
+    if (y != null && y + rowH > bottom) bottom = y + rowH;
+  }
+  for (final r in note.lines.keys) {
+    if ((r + 1) * rowH > bottom) bottom = (r + 1) * rowH;
+  }
+  // 내용이 있으면 한 줄 띄우고, 빈 노트면 첫 줄부터
+  var row = bottom <= 0 ? 1 : (bottom / rowH).ceil() + 1;
+  final rows = <int>[];
+  for (final t in texts) {
+    if (t.trim().isEmpty) continue;
+    final y = row * rowH + rowH * 0.18;
+    final key = freeRowFor(y, rowH, used);
+    used.add(key);
+    note.lines[key] = NoteLine(t, manual: true, x: x, y: y);
+    rows.add(key);
+    row = key + 1;
+  }
+  return rows;
 }

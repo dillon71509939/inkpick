@@ -138,5 +138,46 @@ void main() {
       expect(LlmService.parseSpeechResponse('{"summary": "${'가' * 600}"}', original), isNull);
       expect(LlmService.parseSpeechResponse('글', original), isNull);
     });
+
+    test('녹음에서 찾기: 제목, 요약, 말한 마디', () {
+      final r = rec()..summary = '- 스택과 큐의 차이\n- [일정] 과제 제출';
+      expect(recMatch(<NoteRec>[r], '중간고사'), '중간고사 범위는 3장부터 5장까지입니다.');
+      expect(recMatch(<NoteRec>[r], '차이'), '- 스택과 큐의 차이');
+      expect(recMatch(<NoteRec>[r], '녹음'), '녹음');
+      expect(recMatch(<NoteRec>[r], '없는말'), isNull);
+      expect(recMatch(null, '큐'), isNull);
+      expect(recMatch(<NoteRec>[r], '  '), isNull);
+    });
+
+    test('노트에 넣을 글 나누기: 띄어쓰기에서 끊고, 항목이 넘어가면 들여 쓴다', () {
+      expect(wrapForNote('짧은 글'), <String>['짧은 글']);
+      final long = wrapForNote('- 다음 주 수요일까지 자바 과제를 제출하고 발표 자료도 같이 올립니다', width: 20);
+      expect(long.length, greaterThan(1));
+      expect(long.first.startsWith('- '), isTrue);
+      expect(long[1].startsWith('  '), isTrue);
+      expect(long.every((String l) => l.length <= 22), isTrue);
+      expect(long.join(' ').replaceAll(RegExp(r'\s+'), ' '), '- 다음 주 수요일까지 자바 과제를 제출하고 발표 자료도 같이 올립니다');
+      expect(wrapForNote('가' * 50, width: 20).length, 3); // 띄어쓰기가 없으면 글자 수로
+      expect(wrapForNote('첫 줄\n\n둘째 줄'), <String>['첫 줄', '둘째 줄']);
+    });
+
+    test('노트 맨 아래에 붙이기: 있던 내용과 한 줄 띄우고, 줄 번호가 겹치지 않는다', () {
+      final note = Note(rowHeight: 64);
+      note.strokes.add(InkStroke(<InkPoint>[InkPoint(10, 200, 1), InkPoint(60, 240, 2)])); // 4번째 줄쯤까지 필기
+      note.lines[1] = NoteLine('손글씨에서 나온 줄');
+      final rows = appendTextToNote(note, <String>['요약 첫 줄', '', '요약 둘째 줄']);
+      expect(rows.length, 2);
+      expect(rows.toSet().length, 2);
+      final first = note.lines[rows[0]]!, second = note.lines[rows[1]]!;
+      expect(first.typed && second.typed, isTrue);
+      expect(first.y! > 240 + 64, isTrue); // 필기 아래로 한 줄 띄움
+      expect(second.y! - first.y!, 64);
+      expect(first.manual, isTrue);
+      expect(note.lines[1]!.text, '손글씨에서 나온 줄'); // 있던 줄은 그대로
+      // 빈 노트면 위쪽부터
+      final empty = Note(rowHeight: 64);
+      appendTextToNote(empty, <String>['첫 줄']);
+      expect(empty.lines.values.single.y! < 128, isTrue);
+    });
   });
 }

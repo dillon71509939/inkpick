@@ -526,6 +526,13 @@ function noteText(id) {
   return [...lines.entries()].sort((a, b) => a[0] - b[0]).map(([, l]) => (l.t || '').trim()).filter(Boolean).join(' ');
 }
 
+/** 이 노트의 녹음에서 한 말(제목, 요약, 글). 찾기에서 녹음 내용으로도 노트를 찾게 한다. */
+function recText(id) {
+  const recs = state.recs.get(id);
+  if (!recs?.size) return '';
+  return [...recs.values()].map((r) => `${r.title || ''} ${r.summary || ''} ${(r.segs || []).map((g) => g.t).join(' ')}`).join(' ');
+}
+
 /** [text]에서 [q]가 나온 곳을 형광펜으로 칠해 [el]에 넣는다. 글은 항상 글자로만 넣는다(HTML로 해석하지 않는다). */
 function putMarked(el, text, q) {
   const at = q ? text.toLowerCase().indexOf(q) : -1;
@@ -541,7 +548,7 @@ const thumbs = new Map();
 function thumbOf(id, note) {
   const strokes = state.strokes.get(id);
   const lines = state.lines.get(id);
-  const key = [strokes?.size || 0, [...(strokes?.keys() || [])].pop() || '', lines?.size || 0, note.rowHeight || 64, note.updatedAt || 0, state.images.get(id)?.size || 0].join(':');
+  const key = [isDark() ? 'd' : 'l', strokes?.size || 0, [...(strokes?.keys() || [])].pop() || '', lines?.size || 0, note.rowHeight || 64, note.updatedAt || 0, state.images.get(id)?.size || 0].join(':');
   const had = thumbs.get(id);
   if (had?.key === key) return had.canvas;
   const W = 46, H = 60, ratio = 2;
@@ -558,7 +565,7 @@ function thumbOf(id, note) {
   c.lineCap = c.lineJoin = 'round';
   for (const st of strokes?.values() || []) {
     if (!st.p?.length) continue;
-    c.strokeStyle = css(st.c);
+    c.strokeStyle = ink(st.c);
     c.lineWidth = Math.max(st.w, 1.2 / scale);
     c.beginPath();
     c.moveTo(st.p[0][0], st.p[0][1]);
@@ -582,7 +589,7 @@ function renderList() {
   renderFilter();
   const q = state.query.trim().toLowerCase();
   const list = shownNotes()
-    .filter(([id, n]) => !q || (n.title || '').toLowerCase().includes(q) || noteText(id).toLowerCase().includes(q))
+    .filter(([id, n]) => !q || (n.title || '').toLowerCase().includes(q) || noteText(id).toLowerCase().includes(q) || recText(id).toLowerCase().includes(q))
     .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
   const small = document.createElement('small');
   small.textContent = q ? `"${state.query.trim()}" ${list.length}개` : `${list.length}개`;
@@ -635,6 +642,16 @@ function renderList() {
         badge.textContent = state.sharedWithMe.has(id) ? '공유받음' : '공유 중';
         m.append(badge);
       }
+      const recCount = state.recs.get(id)?.size ?? 0;
+      if (recCount) {
+        // 녹음이 있는 노트 표시
+        const tag = document.createElement('span');
+        tag.className = 'tag';
+        tag.title = `녹음 ${recCount}개`;
+        tag.insertAdjacentHTML('beforeend', '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/></svg>'); // 코드에 적어 둔 그림
+        tag.append(String(recCount));
+        m.append(tag);
+      }
       button.append(thumbOf(id, n), t, s, m);
       button.onclick = () => openNote(id);
       // 노트마다의 메뉴: … 단추를 누르거나 노트를 오른쪽 단추로 누른다
@@ -686,6 +703,21 @@ const ctx = paper.getContext('2d');
 const rowHeightOf = (id) => state.notes.get(id)?.rowHeight || 64;
 const css = (argb) => `rgba(${(argb >> 16) & 255},${(argb >> 8) & 255},${argb & 255},${((argb >>> 24) & 255) / 255})`;
 const isHighlighter = (s) => ((s.c >>> 24) & 255) < 255;
+/** 지금 어두운 화면인가(설정에서 골랐거나, 자동이고 기기가 어두운 모드) */
+const isDark = () => {
+  const t = document.documentElement.dataset.theme;
+  return t === 'dark' || (t !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+};
+/**
+ * 화면에 그릴 때의 획 색. 어두운 화면에서는 종이도 어두우므로 검정에 가까운 펜은 밝게 바꿔 그린다.
+ * 저장된 색은 그대로다(밝은 화면이나 앱에서는 원래 검정으로 보인다). 앱의 노트 다크 모드와 같은 방식.
+ */
+const ink = (argb) => {
+  if (!isDark() || ((argb >>> 24) & 255) < 255) return css(argb);
+  const r = (argb >> 16) & 255, g = (argb >> 8) & 255, b = argb & 255;
+  return 0.299 * r + 0.587 * g + 0.114 * b < 70 ? '#e8ecf4' : css(argb);
+};
+const PAPER = () => (isDark() ? { bg: '#161b23', rule: '#2a3342', dot: '#3b4658', hold: '#252d3a' } : { bg: '#fcfcf8', rule: '#dde3ea', dot: '#b9c2cf', hold: '#e9edf3' });
 
 function renderNote(resetScroll = false) {
   const id = state.current;
@@ -788,9 +820,10 @@ function drawPaper() {
   ctx.setTransform(dpr * z, 0, 0, dpr * z, -sx * dpr, -sy * dpr);
   // 지금 보이는 종이의 범위(종이 좌표)
   const vx0 = sx / z, vy0 = sy / z, vx1 = (sx + vw) / z, vy1 = (sy + vh) / z;
-  ctx.fillStyle = '#fcfcf8';
+  const paperColors = PAPER();
+  ctx.fillStyle = paperColors.bg;
   ctx.fillRect(vx0, vy0, vx1 - vx0, vy1 - vy0);
-  ctx.strokeStyle = '#dde3ea';
+  ctx.strokeStyle = paperColors.rule;
   ctx.lineWidth = 1 / z; // 줄여도 키워도 화면에서는 한 줄 굵기
   // 종이 모양(앱과 같은 이름): 줄·좁은 줄·넓은 줄 / 격자·좁은 격자·넓은 격자 / 점 / 빈 페이지
   const kind = state.notes.get(state.current)?.paper || 'lined';
@@ -809,7 +842,7 @@ function drawPaper() {
   else if (kind === 'grid_wide') (hLines(rowH), vLines(rowH));
   ctx.stroke();
   if (kind === 'dots') {
-    ctx.fillStyle = '#b9c2cf';
+    ctx.fillStyle = paperColors.dot;
     const gap = rowH / 2;
     if (z >= 0.4) for (let y = Math.max(gap, Math.floor(vy0 / gap) * gap); y < vy1; y += gap) for (let x = Math.max(gap, Math.floor(vx0 / gap) * gap); x < vx1; x += gap) ctx.fillRect(x - 1, y - 1, 2, 2);
   }
@@ -825,7 +858,7 @@ function drawPaper() {
       ctx.drawImage(el, box.x + (moving ? mdx : 0), box.y + (moving ? mdy : 0), box.w, box.h);
       ctx.globalAlpha = 1;
     } else {
-      ctx.fillStyle = '#e9edf3'; // 아직 읽는 중이면 자리만 표시
+      ctx.fillStyle = paperColors.hold; // 아직 읽는 중이면 자리만 표시
       ctx.fillRect(box.x, box.y, box.w, box.h);
     }
   }
@@ -853,7 +886,7 @@ function drawStroke(s) {
   }
   const p = s.p;
   if (!p.length) return;
-  ctx.strokeStyle = ctx.fillStyle = css(s.c);
+  ctx.strokeStyle = ctx.fillStyle = ink(s.c);
   ctx.lineWidth = s.w;
   ctx.lineCap = isHighlighter(s) ? 'butt' : 'round';
   ctx.lineJoin = 'round';
@@ -1704,6 +1737,7 @@ function renderLines() {
   $('doc-rec').hidden = !rec;
   if (rec) {
     $('doc-body').hidden = $('doc-ai').hidden = $('doc-empty').hidden = true;
+    $('events').hidden = true; // 날짜 모음은 글 탭의 것
     return void renderRecs();
   }
   $('doc-body').hidden = ai;
@@ -1937,7 +1971,7 @@ function renderColors() {
   $('colors').replaceChildren(
     ...colors.map((c, i) => {
       const b = document.createElement('button');
-      b.style.background = css((c | 0xff000000) >>> 0);
+      b.style.background = ink((c | 0xff000000) >>> 0); // 어두운 화면에서는 검정 펜이 실제로 그려지는 밝은 색으로 보인다
       b.setAttribute('aria-pressed', String(c === current));
       b.setAttribute('aria-label', `색 ${i + 1}`);
       b.onclick = () => {
@@ -2558,7 +2592,15 @@ window.addEventListener('keydown', (e) => {
 function applyTheme(theme) {
   if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
   else delete document.documentElement.dataset.theme;
+  repaintForTheme();
 }
+/** 화면 모드가 바뀌면 종이와 목록의 작은 그림을 새 색으로 다시 그린다. */
+function repaintForTheme() {
+  if (!state.user) return; // 아직 로그인 전
+  renderList();
+  if (state.current) renderNote();
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', repaintForTheme);
 applyTheme(localStorage.getItem('inkpick.theme'));
 
 $('open-settings').onclick = async () => {

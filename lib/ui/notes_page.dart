@@ -7,10 +7,12 @@ import 'package:flutter/material.dart';
 
 import '../db/app_database.dart';
 import '../models/models.dart';
+import '../models/rec.dart';
 import '../services/sync_service.dart';
 import '../util/dates.dart';
 import '../util/folder_rules.dart';
 import '../util/note_sort.dart';
+import '../util/rec_text.dart';
 import 'note_editor_page.dart';
 import 'text_input_page.dart';
 import 'share_sheet.dart';
@@ -45,6 +47,7 @@ class _NotesPageState extends State<NotesPage> {
   Map<int, Subject> _subjects = <int, Subject>{};
   Map<int, int> _eventCounts = <int, int>{};
   String _query = '';
+  Map<String, List<NoteRec>> _recs = <String, List<NoteRec>>{}; // 노트 uid → 그 노트의 녹음들(찾기와 표시에 쓴다)
   _Folder _folder = _Folder.home;
   int? _folderSubject; // _folder가 subject일 때 고른 폴더의 id
   final Set<int> _selected = <int>{}; // 여러 개 고르기: 고른 노트의 id
@@ -87,6 +90,11 @@ class _NotesPageState extends State<NotesPage> {
     try {
       await _db.purgeTrash(days: _trashDays); // 휴지통에서 30일이 지난 노트를 정리한다
       notes = await _db.notes();
+      final recs = <String, List<NoteRec>>{};
+      for (final r in await _db.allRecs()) {
+        (recs[r.noteUid] ??= <NoteRec>[]).add(r);
+      }
+      _recs = recs;
       trash = await _db.trashedNotes();
       subjects = await _db.subjects();
       counts = await _db.eventCounts();
@@ -403,7 +411,7 @@ class _NotesPageState extends State<NotesPage> {
     final source = _folder == _Folder.trash ? _trash : _notes;
     final list = <Note>[
       for (final n in source)
-        if (_inFolder(n) && noteMatches(n, q)) n
+        if (_inFolder(n) && (noteMatches(n, q) || recMatch(_recs[n.uid], q) != null)) n // 녹음에서 한 말로도 찾는다
     ];
     // 휴지통은 넣은 순서(최근 먼저) 그대로 보인다
     return _folder == _Folder.trash ? list : sortNotes(list, _sort);
@@ -960,7 +968,9 @@ class _NotesPageState extends State<NotesPage> {
     final subject = n.subjectId == null ? null : _subjects[n.subjectId];
     final count = n.id == null ? 0 : (_eventCounts[n.id] ?? 0);
     final picked = _selected.contains(n.id);
-    final hit = q.isEmpty ? null : matchLine(n, q);
+    final recCount = _recs[n.uid]?.length ?? 0;
+    final spoken = q.isEmpty ? null : recMatch(_recs[n.uid], q);
+    final hit = q.isEmpty ? null : (matchLine(n, q) ?? (spoken == null ? null : '녹음: $spoken'));
     final preview = n.subtitle; // 요약이 있으면 요약, 없으면 변환 텍스트 앞부분
     String stamp;
     if (inTrash) {
@@ -972,7 +982,7 @@ class _NotesPageState extends State<NotesPage> {
     } else {
       stamp = fmtStamp(n.updatedAt);
     }
-    final meta = '$stamp${subject == null ? '' : ' · ${subject.name}'}';
+    final meta = '$stamp${subject == null ? '' : ' · ${subject.name}'}${recCount == 0 ? '' : ' · 녹음 $recCount'}';
     final Widget leading = _selecting
         ? SizedBox(
             width: 52,

@@ -217,7 +217,9 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
 
   Future<void> _openRecs([String? openId]) async {
     await Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => RecPage(note: _note, readOnly: _readOnly, openId: openId)),
+      MaterialPageRoute<void>(
+        builder: (_) => RecPage(note: _note, readOnly: _readOnly, openId: openId, onInsert: _readOnly ? null : _insertFromRec),
+      ),
     );
     // 녹음 화면에서 등록한 일정이 있을 수 있다
     final id = _note.id;
@@ -228,6 +230,13 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
       }
     }
     if (mounted) setState(() {});
+  }
+
+  /// 녹음 화면에서 고른 글을 노트의 맨 아래에 키보드 줄로 붙인다.
+  void _insertFromRec(List<String> texts) {
+    if (appendTextToNote(_note, texts).isEmpty) return;
+    if (mounted) setState(() {});
+    _scheduleAutosave();
   }
 
   void _recToast(String text) {
