@@ -61,11 +61,13 @@ def tap(x, y, wait=1.5):
 
 def tap_text(text, wait=2.0, last=False):
     """그 글자가 들어 있는 것 가운데 가장 작은 것(가장 구체적인 것)을 누른다. 눌렀으면 True."""
-    found = [n for n in nodes() if text in n[0]]
+    all_nodes = nodes()
+    # 글자가 똑같은 것이 있으면 그것을, 없으면 그 글자가 들어 있는 것을 고른다
+    found = [n for n in all_nodes if n[0] == text or n[0].split(' / ')[0] == text] or [n for n in all_nodes if text in n[0]]
     if not found:
         log(f'못 찾음: "{text}"')
         return False
-    found.sort(key=lambda n: n[3])
+    found.sort(key=lambda n: (n[3], n[2]))
     label, x, y, _ = found[-1] if last else found[0]
     log(f'누름: "{text}" → ({x},{y}) [{label[:40]}]')
     tap(x, y, wait)
@@ -106,17 +108,20 @@ log(f'화면 {W}x{H}')
 time.sleep(14)
 shot('launch'); dump('launch')
 
-# 소개 → 로그인 화면 → 처음 설정
-tap_text('시작하기', wait=3)
-shot('after-intro'); dump('after-intro')
+# 로그인 화면 → 소개 → 처음 설정 → 홈
 tap_text('로그인 없이 써 보기', wait=3)
+shot('intro'); dump('intro')
+tap_text('시작하기', wait=3)
 shot('onboarding'); dump('onboarding')
 swipe(W // 2, int(H * 0.8), W // 2, int(H * 0.2))
 swipe(W // 2, int(H * 0.8), W // 2, int(H * 0.2))
 shot('onboarding-bottom'); dump('onboarding-bottom')
-if not tap_text('모델 없이 시작하기', wait=4):
-    tap_text('시작하기', wait=4, last=True)
+if not tap_text('모델 없이 시작하기', wait=5):
+    tap_text('시작하기', wait=5, last=True)
 shot('home'); dump('home')
+swipe(W // 2, int(H * 0.8), W // 2, int(H * 0.3))
+shot('home-2')
+swipe(W // 2, int(H * 0.3), W // 2, int(H * 0.8))
 
 # 아래 탭들
 for label, name in (('노트', 'notes'), ('플래너', 'planner'), ('설정', 'settings')):
