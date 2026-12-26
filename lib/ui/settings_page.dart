@@ -980,7 +980,7 @@ class _SettingsPageState extends State<SettingsPage> {
             child: Column(
               children: [
                 for (var i = 0; i < items.length; i++) ...[
-                  if (i > 0) Divider(height: 1, indent: 56),
+                  if (i > 0) Divider(height: 1, indent: 16, endIndent: 16),
                   items[i],
                 ],
               ],

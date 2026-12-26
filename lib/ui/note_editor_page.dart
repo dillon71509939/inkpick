@@ -2119,6 +2119,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
 
   Widget _buildToolbar() {
     final subject = _subjectOf(_note.subjectId);
+    // 폰처럼 좁은 화면에서는 과목 이름표를 색 동그라미로 줄여 도구가 들어갈 자리를 만든다
+    final narrow = MediaQuery.sizeOf(context).width < 520;
     return Container(
       height: 52,
       padding: EdgeInsets.symmetric(horizontal: 8),
@@ -2128,19 +2130,27 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
       ),
       child: Row(
         children: [
-          ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: 120),
-            child: ActionChip(
-              avatar: CircleAvatar(backgroundColor: subject == null ? kNoSubject : Color(subject.color), radius: 7),
-              label: Text(subject?.name ?? '과목', overflow: TextOverflow.ellipsis),
+          if (narrow)
+            IconButton(
+              tooltip: subject == null ? '과목 고르기' : '과목: ${subject.name}',
+              visualDensity: VisualDensity.compact,
+              icon: CircleAvatar(backgroundColor: subject == null ? kNoSubject : Color(subject.color), radius: 9),
               onPressed: _chooseSubject,
+            )
+          else
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: 120),
+              child: ActionChip(
+                avatar: CircleAvatar(backgroundColor: subject == null ? kNoSubject : Color(subject.color), radius: 7),
+                label: Text(subject?.name ?? '과목', overflow: TextOverflow.ellipsis),
+                onPressed: _chooseSubject,
+              ),
             ),
-          ),
           // 좁은 화면에서도 넘치지 않도록 도구들은 가로로 밀 수 있게 한다
           Expanded(
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
-              reverse: true,
+              // 가장 많이 쓰는 펜이 항상 먼저 보이게 왼쪽부터 놓는다(넘치는 도구는 옆으로 밀어서 본다)
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [

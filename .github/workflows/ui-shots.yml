@@ -11,6 +11,7 @@ on:
     branches: [main]
     paths:
       - 'tool/ui_tour.py'
+      - 'lib/ui/**'
       - '.github/workflows/ui-shots.yml'
 
 permissions:
