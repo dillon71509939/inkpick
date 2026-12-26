@@ -1,0 +1,112 @@
+# 가상 폰에서 앱 화면 찍기.
+#
+# 기기 없이도 앱이 실제로 어떻게 보이는지 확인하려고 만든 것이다.
+# 가상 폰에 앱을 깔고 tool/ui_tour.py가 차례로 눌러 보며 화면을 찍어, ui-shots 가지에 올린다.
+# 둘러보는 순서(tool/ui_tour.py)나 이 파일을 고쳐 올리면 돈다. 앱 코드가 그대로면 지난번에 만든 설치 파일을 다시 쓴다.
+name: 화면 찍기
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'tool/ui_tour.py'
+      - '.github/workflows/ui-shots.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-shots
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest # setup.ps1이 윈도우용이다
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # 앱 코드가 같으면 다시 만들지 않는다
+      - name: 지난번 설치 파일
+        id: apk
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ui-apk
+          key: ui-apk-x64-${{ hashFiles('lib/**', 'pubspec.yaml', 'setup.ps1', 'assets/**') }}
+          enableCrossOsArchive: true
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        if: steps.apk.outputs.cache-hit != 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        if: steps.apk.outputs.cache-hit != 'true'
+        with:
+          flutter-version: '3.47.2'
+          channel: stable
+          cache: true
+
+      - name: 가상 폰용 설치 파일 만들기 (x64, 키 없음)
+        if: steps.apk.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          ./setup.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Add-Content android/gradle.properties "`nkotlin.incremental=false"
+          flutter build apk --debug --target-platform android-x64
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          New-Item -ItemType Directory -Force ui-apk | Out-Null
+          Copy-Item build/app/outputs/flutter-apk/app-debug.apk ui-apk/app.apk
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-apk
+          path: ui-apk/app.apk
+          retention-days: 1
+
+  tour:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # ui-shots 가지에 그림을 올린다
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ui-apk
+          path: ui-apk
+
+      - name: 가상 폰을 빠르게 돌리기 위한 설정 (KVM)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: 가상 폰에서 둘러보며 찍기
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          script: mkdir -p shots && python3 tool/ui_tour.py ui-apk/app.apk shots
+
+      - name: 그림을 ui-shots 가지에 올리기
+        if: always()
+        run: |
+          ls -la shots || exit 0
+          cd shots
+          git init -q -b ui-shots
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "가상 폰에서 찍은 앱 화면입니다(커밋 ${GITHUB_SHA::7}). 자동으로 덮어씁니다." > README.md
+          git add -A
+          git commit -q -m "화면 ${GITHUB_SHA::7}"
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ui-shots
